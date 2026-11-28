@@ -362,7 +362,9 @@ final class RequestBag<Delegate: HTTPClientResponseDelegate & Sendable>: Sendabl
                     self.consumeMoreBodyData0(resultOfPreviousConsume: $0)
                 }
 
-        case .succeedRequest:
+        case .succeedRequest(let backpressurePromise, let executorToCancel):
+            executorToCancel?.cancelRequest(self)
+            backpressurePromise?.fail(HTTPClientError.requestStreamCancelled)
             do {
                 let response = try self.delegate.didFinishRequest(task: self.task)
                 self.task.promise.succeed(response)

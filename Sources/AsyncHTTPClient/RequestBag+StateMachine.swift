@@ -435,7 +435,10 @@ extension RequestBag.StateMachine {
     enum ReceiveResponseEndAction {
         case consume(ByteBuffer)
         case redirect(RedirectHandler<Delegate.Response>, HTTPResponseHead, URL)
-        case succeedRequest
+        /// Succeed the task. The request body stream is not finished if the executor is set: the upload is
+        /// abandoned and the executor must be cancelled, or it keeps the connection until the server closes
+        /// it. The promise is an optional backpressure promise, that needs to be failed.
+        case succeedRequest(failWritePromise: EventLoopPromise<Void>?, executorToCancel: HTTPRequestExecutor?)
         case none
     }
 
@@ -464,14 +467,17 @@ extension RequestBag.StateMachine {
 
         case .executing(let executor, let requestState, .waitingForRemote):
             guard var newChunks = newChunks, !newChunks.isEmpty else {
+                // The response is complete and there is nothing left for the delegate to consume. This is the
+                // same as in `consumeMoreBodyData`: if the request body stream is not finished, the task
+                // succeeds without it and the executor is cancelled.
+                self.state = .finished(error: nil)
                 switch requestState {
-                case .initialized, .paused, .producing:
-                    self.state = .executing(executor, requestState, .endReceived)
-                    return .none
-
                 case .finished:
-                    self.state = .finished(error: nil)
-                    return .succeedRequest
+                    return .succeedRequest(failWritePromise: nil, executorToCancel: nil)
+                case .paused(let promise):
+                    return .succeedRequest(failWritePromise: promise, executorToCancel: executor)
+                case .initialized, .producing:
+                    return .succeedRequest(failWritePromise: nil, executorToCancel: executor)
                 }
             }
 
