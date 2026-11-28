@@ -29,6 +29,13 @@ import Foundation
 
 extension HTTPClient {
     /// A request body.
+    ///
+    /// A server can answer before it has read the whole body. For a status of 300 or above, and for a 2xx as
+    /// well, the request ends as soon as the response is complete and the delegate has consumed it. The rest
+    /// of the body is not sent: the connection is closed (HTTP/1.1) or the stream is reset (HTTP/2), and the
+    /// pending or next write of a streamed body fails with ``HTTPClientError/requestStreamCancelled``. The
+    /// request succeeds. The delegate gets neither ``HTTPClientResponseDelegate/didSendRequest(task:)-9od5p``
+    /// nor ``HTTPClientResponseDelegate/didReceiveError(task:_:)-fhsg``.
     public struct Body: Sendable {
         /// A streaming uploader.
         ///

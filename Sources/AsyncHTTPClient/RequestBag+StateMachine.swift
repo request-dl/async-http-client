@@ -63,7 +63,6 @@ extension RequestBag {
             case initialized(RedirectHandler<Delegate.Response>?)
             case buffering(CircularBuffer<ByteBuffer>, next: Next)
             case waitingForRemote
-            case endReceived
         }
 
         private var state: State
@@ -165,8 +164,7 @@ extension RequestBag.StateMachine {
             return .none
 
         case .executing(_, .initialized, .buffering),
-            .executing(_, .initialized, .waitingForRemote),
-            .executing(_, .initialized, .endReceived):
+            .executing(_, .initialized, .waitingForRemote):
             preconditionFailure("Invalid states: Response can not be received before request")
 
         case .redirected:
@@ -262,7 +260,6 @@ extension RequestBag.StateMachine {
 
     enum FinishAction {
         case forwardStreamFinished(HTTPRequestExecutor, EventLoopPromise<Void>?)
-        case forwardStreamFinishedAndSucceedTask(HTTPRequestExecutor, EventLoopPromise<Void>?)
         case forwardStreamFailureAndFailTask(HTTPRequestExecutor, Error, EventLoopPromise<Void>?)
         case none
     }
@@ -282,9 +279,6 @@ extension RequestBag.StateMachine {
                     case .initialized, .buffering, .waitingForRemote:
                         self.state = .executing(executor, .finished, responseState)
                         return .forwardStreamFinished(executor, nil)
-                    case .endReceived:
-                        self.state = .finished(error: nil)
-                        return .forwardStreamFinishedAndSucceedTask(executor, nil)
                     }
 
                 case .failure(let error):
@@ -299,9 +293,6 @@ extension RequestBag.StateMachine {
                     case .initialized, .buffering, .waitingForRemote:
                         self.state = .executing(executor, .finished, responseState)
                         return .forwardStreamFinished(executor, promise)
-                    case .endReceived:
-                        self.state = .finished(error: nil)
-                        return .forwardStreamFinishedAndSucceedTask(executor, promise)
                     }
 
                 case .failure(let error):
@@ -384,7 +375,7 @@ extension RequestBag.StateMachine {
         switch self.state {
         case .initialized, .queued, .deadlineExceededWhileQueued:
             preconditionFailure("How can we receive a response body part, if the request hasn't started yet.")
-        case .executing(_, _, .initialized), .executing(_, _, .endReceived):
+        case .executing(_, _, .initialized):
             preconditionFailure("If we receive a response body, we must have received a head before")
 
         case .executing(let executor, let requestState, .buffering(var currentBuffer, next: let next)):
@@ -435,7 +426,10 @@ extension RequestBag.StateMachine {
     enum ReceiveResponseEndAction {
         case consume(ByteBuffer)
         case redirect(RedirectHandler<Delegate.Response>, HTTPResponseHead, URL)
-        case succeedRequest
+        /// Succeed the task. The request body stream is not finished if the executor is set: the upload is
+        /// abandoned and the executor must be cancelled, or it keeps the connection until the server closes
+        /// it. The promise is an optional backpressure promise, that needs to be failed.
+        case succeedRequest(failWritePromise: EventLoopPromise<Void>?, executorToCancel: HTTPRequestExecutor?)
         case none
     }
 
@@ -443,7 +437,7 @@ extension RequestBag.StateMachine {
         switch self.state {
         case .initialized, .queued, .deadlineExceededWhileQueued:
             preconditionFailure("How can we receive a response body part, if the request hasn't started yet.")
-        case .executing(_, _, .initialized), .executing(_, _, .endReceived):
+        case .executing(_, _, .initialized):
             preconditionFailure("If we receive a response body, we must have received a head before")
 
         case .executing(let executor, let requestState, .buffering(var buffer, next: let next)):
@@ -464,14 +458,17 @@ extension RequestBag.StateMachine {
 
         case .executing(let executor, let requestState, .waitingForRemote):
             guard var newChunks = newChunks, !newChunks.isEmpty else {
+                // The response is complete and there is nothing left for the delegate to consume. This is the
+                // same as in `consumeMoreBodyData`: if the request body stream is not finished, the task
+                // succeeds without it and the executor is cancelled.
+                self.state = .finished(error: nil)
                 switch requestState {
-                case .initialized, .paused, .producing:
-                    self.state = .executing(executor, requestState, .endReceived)
-                    return .none
-
                 case .finished:
-                    self.state = .finished(error: nil)
-                    return .succeedRequest
+                    return .succeedRequest(failWritePromise: nil, executorToCancel: nil)
+                case .paused(let promise):
+                    return .succeedRequest(failWritePromise: promise, executorToCancel: executor)
+                case .initialized, .producing:
+                    return .succeedRequest(failWritePromise: nil, executorToCancel: executor)
                 }
             }
 
@@ -532,7 +529,7 @@ extension RequestBag.StateMachine {
             self.state = .finished(error: error)
             return .failTask(error, executorToCancel: executor)
 
-        case .executing(_, _, .waitingForRemote), .executing(_, _, .endReceived):
+        case .executing(_, _, .waitingForRemote):
             preconditionFailure(
                 "Invalid state... We just returned from a consumption function. We can't already be waiting"
             )
@@ -606,10 +603,6 @@ extension RequestBag.StateMachine {
                 "Invalid state... We just returned from a consumption function. We can't already be waiting"
             )
 
-        case .executing(_, _, .endReceived):
-            // we can't succeed the request here, as we have not sent all request parts.
-            return .doNothing
-
         case .redirected:
             return .doNothing
 
@@ -654,25 +647,11 @@ extension RequestBag.StateMachine {
     enum FailAction {
         case failTask(Error, HTTPRequestScheduler?, HTTPRequestExecutor?)
         case cancelExecutor(HTTPRequestExecutor)
-        /// The response is complete and the executor won't take any more request body parts.
-        /// Succeed the task and fail the pending request body write future, if any.
-        case succeedTask(failWritePromise: EventLoopPromise<Void>?)
         case none
     }
 
     mutating func fail(_ error: Error) -> FailAction {
         switch self.state {
-        case .executing(_, let requestState, .endReceived)
-        where (error as? HTTPClientError) == .requestStreamCancelled:
-            // The response is complete, we only wait for the request body stream to finish. The
-            // executor has stopped taking request body parts, because the server answered with
-            // a status >= 300 or closed the connection. There is nothing left to wait for.
-            self.state = .finished(error: nil)
-            if case .paused(let promise) = requestState {
-                return .succeedTask(failWritePromise: promise)
-            }
-            return .succeedTask(failWritePromise: nil)
-
         case .executing(_, _, .buffering(_, next: .eof))
         where (error as? HTTPClientError) == .requestStreamCancelled:
             // The response is complete, but the delegate is still consuming it. The task will
@@ -695,8 +674,7 @@ extension RequestBag.StateMachine {
             // this would override another error, let's keep the first one
             return .cancelExecutor(executor)
         case .executing(let executor, _, .initialized),
-            .executing(let executor, _, .waitingForRemote),
-            .executing(let executor, _, .endReceived):
+            .executing(let executor, _, .waitingForRemote):
             self.state = .finished(error: error)
             return .failTask(error, nil, executor)
         case .redirected:

@@ -545,16 +545,17 @@ class HTTP2ClientRequestHandlerTests: XCTestCase {
         }
     }
 
-    func testUploadContinuesAfterEarly2xxResponse() throws {
+    func testUploadIsCancelledAfterEarly2xxResponse() throws {
         let (embedded, requestBag, finishStream) = try self.makeStreamingRequestWithEarly2xxResponse()
 
-        // The h2 stream is still open in our direction. The rest of the body goes out.
-        finishStream.succeed(())
-        XCTAssertNoThrow(
-            try embedded.receiveBodyAndVerify { XCTAssertEqual($0, .byteBuffer(ByteBuffer(bytes: 4...7))) }
-        )
-        XCTAssertNoThrow(try embedded.receiveEnd())
+        // The response is complete and has no body for the delegate to consume, so the request is done. The h2
+        // stream is closed (reset), or it would stay open for as long as the server lets it.
         XCTAssertNoThrow(try requestBag.task.futureResult.wait())
+        XCTAssertFalse(embedded.isActive)
+
+        // The rest of the body is not sent.
+        finishStream.succeed(())
+        XCTAssertNil(try embedded.readOutbound(as: HTTPClientRequestPart.self))
     }
 
     func testStreamClosedAfterEarly2xxResponseSucceedsTheRequest() throws {

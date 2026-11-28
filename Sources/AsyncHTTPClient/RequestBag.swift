@@ -243,27 +243,6 @@ final class RequestBag<Delegate: HTTPClientResponseDelegate & Sendable>: Sendabl
             }
             writer.finishRequestBodyStream(trailers: nil, request: self, promise: promise)
 
-        case .forwardStreamFinishedAndSucceedTask(let writer, let writerPromise):
-            let promise = writerPromise ?? self.task.eventLoop.makePromise(of: Void.self)
-            promise.futureResult.whenComplete { result in
-                switch result {
-                case .success:
-                    self.delegate.didSendRequest(task: self.task)
-                    self.finishTask0()
-
-                case .failure(let error) where (error as? HTTPClientError) == .requestStreamCancelled:
-                    // The response has been received completely, and the executor has already let go
-                    // of the exchange, for example because the server answered and closed the
-                    // connection before the request body was complete. The request is over, there is
-                    // nothing left to send. Don't tell the delegate the request was sent.
-                    self.finishTask0()
-
-                case .failure(let error):
-                    self.failTask0(error)
-                }
-            }
-            writer.finishRequestBodyStream(trailers: nil, request: self, promise: promise)
-
         case .forwardStreamFailureAndFailTask(let writer, let error, let promise):
             writer.cancelRequest(self)
             promise?.fail(error)
@@ -272,17 +251,6 @@ final class RequestBag<Delegate: HTTPClientResponseDelegate & Sendable>: Sendabl
     }
 
     // MARK: Request delegate calls
-
-    private func finishTask0() {
-        self.task.eventLoop.assertInEventLoop()
-
-        do {
-            let response = try self.delegate.didFinishRequest(task: self.task)
-            self.task.promise.succeed(response)
-        } catch {
-            self.task.promise.fail(error)
-        }
-    }
 
     func failTask0(_ error: Error) {
         self.task.eventLoop.assertInEventLoop()
@@ -362,7 +330,9 @@ final class RequestBag<Delegate: HTTPClientResponseDelegate & Sendable>: Sendabl
                     self.consumeMoreBodyData0(resultOfPreviousConsume: $0)
                 }
 
-        case .succeedRequest:
+        case .succeedRequest(let backpressurePromise, let executorToCancel):
+            executorToCancel?.cancelRequest(self)
+            backpressurePromise?.fail(HTTPClientError.requestStreamCancelled)
             do {
                 let response = try self.delegate.didFinishRequest(task: self.task)
                 self.task.promise.succeed(response)
@@ -459,9 +429,6 @@ final class RequestBag<Delegate: HTTPClientResponseDelegate & Sendable>: Sendabl
             self.failTask0(error)
         case .cancelExecutor(let executor):
             executor.cancelRequest(self)
-        case .succeedTask(let writePromise):
-            self.finishTask0()
-            writePromise?.fail(HTTPClientError.requestStreamCancelled)
         case .none:
             break
         }

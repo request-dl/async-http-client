@@ -604,10 +604,9 @@ final class RequestBagTests: XCTestCase {
 
                         switch result {
                         case .success:
-                            // upload can now continue even after we have received the response end.
-                            break
+                            XCTFail("The upload must be cancelled, the response is complete.")
                         case .failure(let failure):
-                            XCTFail("Unexpected error: \(failure)")
+                            XCTAssertEqual(failure as? HTTPClientError, .requestStreamCancelled)
                         }
                     }
                 }
@@ -644,9 +643,13 @@ final class RequestBagTests: XCTestCase {
         bag.receiveResponseHead(.init(version: .http1_1, status: .movedPermanently))
         XCTAssertNoThrow(try XCTUnwrap(delegate.backpressurePromise).succeed(()))
         bag.receiveResponseEnd([], trailers: nil)
-        XCTAssertEqual(delegate.hitDidReceiveResponse, 0)
 
-        // if we now write our second part of the response this should fail the backpressure promise
+        // The response is complete and the delegate has nothing left to consume: the request is done, and
+        // the executor is cancelled, because nothing else would release it while the upload is open.
+        XCTAssertEqual(delegate.hitDidReceiveResponse, 1)
+        XCTAssertTrue(executor.isCancelled)
+
+        // if we now write our second part of the request this should fail
         writeSecondPartPromise.succeed(())
         XCTAssertEqual(delegate.hitDidReceiveResponse, 1)
 
@@ -666,19 +669,18 @@ final class RequestBagTests: XCTestCase {
         XCTAssertEqual(delegate.hitDidSendRequest, 0)
     }
 
-    func testRequestStreamFailingAfterResponseEndNotifiesTheDelegate() throws {
+    func testRequestStreamFailingAfterResponseEndDoesNotFailTheTask() throws {
         struct MyError: Error, Equatable {}
 
         let (bag, delegate) = try self.makeBagWithResponseEndedBeforeRequestStream(
             finishRequestBodyStreamError: MyError()
         )
 
-        XCTAssertThrowsError(try bag.task.futureResult.wait()) { error in
-            XCTAssertEqualTypeAndValue(error, MyError())
-        }
-        XCTAssertEqual(delegate.hitDidReceiveResponse, 0)
-        XCTAssertEqual(delegate.hitDidReceiveError, 1)
-        XCTAssertEqualTypeAndValue(try XCTUnwrap(delegate.lastError), MyError())
+        // The task was done when the response ended. What happens to the abandoned request body stream
+        // afterwards does not change that.
+        XCTAssertNoThrow(try bag.task.futureResult.wait())
+        XCTAssertEqual(delegate.hitDidReceiveResponse, 1)
+        XCTAssertEqual(delegate.hitDidReceiveError, 0)
         XCTAssertEqual(delegate.hitDidSendRequest, 0)
     }
 
@@ -724,9 +726,9 @@ final class RequestBagTests: XCTestCase {
         XCTAssertNoThrow(try XCTUnwrap(delegate.backpressurePromise).succeed(()))
         writeSecondPart.succeed(())
         bag.receiveResponseEnd([], trailers: nil)
-        XCTAssertEqual(delegate.hitDidReceiveResponse, 0)
+        XCTAssertEqual(delegate.hitDidReceiveResponse, 1)
 
-        // The executor won't take any more request body parts.
+        // The executor won't take any more request body parts. The task is done already.
         bag.fail(HTTPClientError.requestStreamCancelled)
 
         XCTAssertNoThrow(try bag.task.futureResult.wait())
@@ -827,9 +829,61 @@ final class RequestBagTests: XCTestCase {
         XCTAssertEqual(delegate.hitDidReceiveError, 0)
     }
 
-    /// Runs a request whose response is received completely while the request body stream is still open.
-    /// Then lets the stream finish, and the executor fail the promise it was given with
-    /// `finishRequestBodyStreamError`.
+    func testExecutorIsCancelledIfResponseWithoutBodyEndsWhileRequestStreamIsStillOpen() throws {
+        // A 204, or a 200 with a content length of zero, that the server sends before the upload is done.
+        // The same applies to a response whose body was consumed before its end arrived.
+        for (name, body) in [("without body", [ByteBuffer]()), ("with a consumed body", [ByteBuffer(string: "body")])] {
+            let embeddedEventLoop = EmbeddedEventLoop()
+            defer { XCTAssertNoThrow(try embeddedEventLoop.syncShutdownGracefully()) }
+
+            let finishStream = embeddedEventLoop.makePromise(of: Void.self)
+            defer { finishStream.succeed(()) }
+            let request = try HTTPClient.Request(
+                url: "https://swift.org",
+                method: .POST,
+                body: .stream { writer in
+                    writer.write(.byteBuffer(.init(bytes: 0...3))).flatMap { finishStream.futureResult }
+                }
+            )
+
+            let delegate = UploadCountingDelegate(eventLoop: embeddedEventLoop)
+            let bag = try RequestBag(
+                request: request,
+                eventLoopPreference: .delegate(on: embeddedEventLoop),
+                task: .init(eventLoop: embeddedEventLoop, logger: Logger(label: "test")),
+                redirectHandler: nil,
+                connectionDeadline: .now() + .seconds(30),
+                requestOptions: .forTests(),
+                delegate: delegate
+            )
+
+            let executor = MockRequestExecutor(eventLoop: embeddedEventLoop)
+            executor.runRequest(bag)
+            bag.resumeRequestBodyStream()
+            XCTAssertNoThrow(try executor.receiveRequestBody { XCTAssertEqual($0, ByteBuffer(bytes: 0...3)) })
+
+            bag.receiveResponseHead(.init(version: .http1_1, status: .ok))
+            XCTAssertNoThrow(try XCTUnwrap(delegate.backpressurePromise).succeed(()))
+            if let part = body.first {
+                bag.receiveResponseBodyParts([part])
+                XCTAssertEqual(delegate.lastBodyPart, part, name)
+                XCTAssertNoThrow(try XCTUnwrap(delegate.backpressurePromise).succeed(()))
+            }
+            XCTAssertFalse(executor.isCancelled, name)
+
+            // The delegate has consumed everything that came before the end. The response is complete and the
+            // request body stream is not finished: nothing else will release the connection.
+            bag.receiveResponseEnd(nil, trailers: nil)
+            XCTAssertNoThrow(try bag.task.futureResult.wait(), name)
+            XCTAssertTrue(executor.isCancelled, name)
+            XCTAssertEqual(delegate.hitDidReceiveResponse, 1, name)
+            XCTAssertEqual(delegate.hitDidReceiveError, 0, name)
+        }
+    }
+
+    /// Runs a request whose response is received completely while the request body stream is still open, and
+    /// that succeeds right then. Then lets the stream finish, and the executor fail the promise it was given
+    /// with `finishRequestBodyStreamError`.
     private func makeBagWithResponseEndedBeforeRequestStream(
         finishRequestBodyStreamError: any Error
     ) throws -> (RequestBag<UploadCountingDelegate>, UploadCountingDelegate) {
@@ -868,7 +922,8 @@ final class RequestBagTests: XCTestCase {
         bag.receiveResponseHead(.init(version: .http1_1, status: .requestTimeout))
         XCTAssertNoThrow(try XCTUnwrap(delegate.backpressurePromise).succeed(()))
         bag.receiveResponseEnd([], trailers: nil)
-        XCTAssertEqual(delegate.hitDidReceiveResponse, 0)
+        // The response is complete: the task does not wait for the request body stream.
+        XCTAssertEqual(delegate.hitDidReceiveResponse, 1)
         XCTAssertEqual(delegate.hitDidReceiveError, 0)
 
         finishStreamPromise.succeed(())
