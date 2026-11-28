@@ -97,9 +97,31 @@ final class HTTPClientTests: XCTestCaseHTTPClientTestsBaseClass {
         XCTAssertNoThrow(try Request(url: "http://localhost:65535/"))
     }
 
+    func testRequestURLWithPortThatDoesNotFitInAnIntThrows() throws {
+        // `URL.port` is nil for these, which is not "no port": the request must not go to the default port.
+        for url in [
+            "http://127.0.0.1:99999999999999999999/",
+            "http://127.0.0.1:9223372036854775808",
+            "https://localhost:99999999999999999999/path?query=1#fragment",
+            "http://[::1]:99999999999999999999/",
+            "http://user:password@127.0.0.1:99999999999999999999/",
+            "http://user@localhost:99999999999999999999",
+        ] {
+            XCTAssertThrowsError(try Request(url: url), url) { error in
+                XCTAssertEqual(error as? HTTPClientError, .invalidURL, url)
+            }
+        }
+
+        // An empty port is no port, and a colon that does not start a port is not one either.
+        XCTAssertEqual(try Request(url: "http://127.0.0.1:/").port, 80)
+        XCTAssertEqual(try Request(url: "https://localhost:/path").port, 443)
+        XCTAssertEqual(try Request(url: "http://[::1]/").port, 80)
+        XCTAssertEqual(try Request(url: "http://user:password@localhost/a:99999999999999999999").port, 80)
+        XCTAssertEqual(try Request(url: "http://localhost/?redirect=http://host:99999999999999999999").port, 80)
+    }
+
     func testRedirectToPortOutOfRangeFailsTheRequest() throws {
         // A server controls the `Location` header, so this must fail the request and not the process.
-        let targetURL = "http://127.0.0.1:99999/"
         let followClient = HTTPClient(
             eventLoopGroupProvider: .shared(self.clientGroup),
             configuration: HTTPClient.Configuration(redirectConfiguration: .follow(max: 10, allowCycles: true))
@@ -116,15 +138,18 @@ final class HTTPClientTests: XCTestCaseHTTPClientTestsBaseClass {
         )
         defer { XCTAssertNoThrow(try customClient.syncShutdown()) }
 
-        for client in [followClient, customClient] {
-            let request = try Request(
-                url: self.defaultHTTPBinURLPrefix + "redirect/target",
-                method: .GET,
-                headers: ["X-Target-Redirect-URL": targetURL],
-                body: nil
-            )
-            XCTAssertThrowsError(try client.execute(request: request).wait()) { error in
-                XCTAssertEqual(error as? HTTPClientError, .invalidURL)
+        // The second one does not fit in an `Int`, so the URL has no port as far as `URL.port` goes.
+        for targetURL in ["http://127.0.0.1:99999/", "http://127.0.0.1:99999999999999999999/"] {
+            for client in [followClient, customClient] {
+                let request = try Request(
+                    url: self.defaultHTTPBinURLPrefix + "redirect/target",
+                    method: .GET,
+                    headers: ["X-Target-Redirect-URL": targetURL],
+                    body: nil
+                )
+                XCTAssertThrowsError(try client.execute(request: request).wait(), targetURL) { error in
+                    XCTAssertEqual(error as? HTTPClientError, .invalidURL, targetURL)
+                }
             }
         }
     }
@@ -3785,6 +3810,115 @@ final class HTTPClientTests: XCTestCaseHTTPClientTestsBaseClass {
                 "keepWriting: \(keepWriting)"
             )
         }
+    }
+
+    /// The server answers with a 2xx as soon as it has the request head and keeps reading, while the request
+    /// body stream of the client is still open (parked on a promise, or writing until a write fails). The
+    /// client allows one connection (HTTP/1.1) or one stream (HTTP/2), so the next request only runs if the
+    /// first one released it. Both requests have a deadline: without the release the first never finishes.
+    private func assertEarlyResponseReleasesTheConnection(
+        _ mode: HTTPBin<HTTPEarlyResponseHandler>.Mode,
+        status: HTTPResponseStatus,
+        responseBody: String? = nil,
+        chunkedEndDelay: TimeAmount? = nil,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws {
+        let scheme: String
+        switch mode {
+        case .http2: scheme = "https"
+        case .http1_1, .refuse: scheme = "http"
+        }
+
+        for keepWriting in [false, true] {
+            let bin = HTTPBin(mode) { _ in
+                HTTPEarlyResponseHandler(
+                    status: status,
+                    closeConnection: false,
+                    responseBody: responseBody,
+                    chunkedEndDelay: chunkedEndDelay
+                )
+            }
+            defer { XCTAssertNoThrow(try bin.shutdown(), file: file, line: line) }
+
+            var configuration = HTTPClient.Configuration()
+            configuration.tlsConfiguration = .clientDefault
+            configuration.tlsConfiguration?.certificateVerification = .none
+            configuration.connectionPool.concurrentHTTP1ConnectionsPerHostSoftLimit = 1
+            let client = HTTPClient(eventLoopGroupProvider: .shared(self.clientGroup), configuration: configuration)
+            defer { XCTAssertNoThrow(try client.syncShutdown(), file: file, line: line) }
+
+            let eventLoop = self.clientGroup.next()
+            let finishStream = eventLoop.makePromise(of: Void.self)
+            defer { finishStream.succeed(()) }
+
+            var request = try HTTPClient.Request(url: "\(scheme)://localhost:\(bin.port)/", method: .POST)
+            request.body = .stream { writer in
+                guard keepWriting else {
+                    return writer.write(.byteBuffer(ByteBuffer(string: "1234"))).flatMap { finishStream.futureResult }
+                }
+                // Writes a part every few milliseconds, until a write fails.
+                func loop() -> EventLoopFuture<Void> {
+                    writer.write(.byteBuffer(ByteBuffer(string: "1234"))).flatMap {
+                        eventLoop.scheduleTask(in: .milliseconds(5)) {}.futureResult.flatMap { loop() }
+                    }
+                }
+                return loop()
+            }
+
+            let delegate = HTTPEarlyResponseDelegate(headReceived: eventLoop.makePromise())
+            let first = try client.execute(
+                request: request,
+                delegate: delegate,
+                eventLoop: .delegate(on: eventLoop),
+                deadline: .now() + .seconds(5)
+            ).futureResult.wait()
+            XCTAssertEqual(first, status, "keepWriting: \(keepWriting)", file: file, line: line)
+
+            let second = try HTTPClient.Request(url: "\(scheme)://localhost:\(bin.port)/", method: .GET)
+            XCTAssertEqual(
+                try client.execute(request: second, deadline: .now() + .seconds(5)).wait().status,
+                status,
+                "keepWriting: \(keepWriting)",
+                file: file,
+                line: line
+            )
+        }
+    }
+
+    func testConnectionIsReleasedIfServerAnswersEarlyWithoutBody() throws {
+        for status in [HTTPResponseStatus.noContent, .ok] {
+            try self.assertEarlyResponseReleasesTheConnection(.http1_1(), status: status)
+        }
+    }
+
+    func testStreamIsReleasedIfServerAnswersEarlyWithoutBodyOverHTTP2() throws {
+        for status in [HTTPResponseStatus.noContent, .ok] {
+            try self.assertEarlyResponseReleasesTheConnection(
+                .http2(settings: [.init(parameter: .maxConcurrentStreams, value: 1)]),
+                status: status
+            )
+        }
+    }
+
+    func testConnectionIsReleasedIfResponseBodyWasConsumedBeforeItsEnd() throws {
+        // The server sends the head and the body, and the end of the chunked response later, when the
+        // delegate has consumed the body already.
+        try self.assertEarlyResponseReleasesTheConnection(
+            .http1_1(),
+            status: .ok,
+            responseBody: "body",
+            chunkedEndDelay: .milliseconds(100)
+        )
+    }
+
+    func testStreamIsReleasedIfResponseBodyWasConsumedBeforeItsEndOverHTTP2() throws {
+        try self.assertEarlyResponseReleasesTheConnection(
+            .http2(settings: [.init(parameter: .maxConcurrentStreams, value: 1)]),
+            status: .ok,
+            responseBody: "body",
+            chunkedEndDelay: .milliseconds(100)
+        )
     }
 
     func testStreamIsReleasedIfServerAnswersEarlyWithBodyOverHTTP2() throws {

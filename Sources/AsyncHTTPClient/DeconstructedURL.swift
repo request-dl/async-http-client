@@ -66,7 +66,11 @@ extension DeconstructedURL {
             #endif
             // `URL` accepts a port that does not fit in 16 bits. NIO's `SocketAddress(ipAddress:port:)`
             // traps on it, so it must be rejected before the address is built. A `Location` header of
-            // a response can carry such a port.
+            // a response can carry such a port. If the port does not even fit in an `Int`, `url.port` is
+            // nil, which must not be taken for "no port": the request would go to the default port.
+            if url.port == nil && url.hasPortInAuthority {
+                throw HTTPClientError.invalidURL
+            }
             let port = url.port ?? scheme.defaultPort
             guard (0...Int(UInt16.max)).contains(port) else {
                 throw HTTPClientError.invalidURL
@@ -99,6 +103,39 @@ extension DeconstructedURL {
                 uri: uri
             )
         }
+    }
+}
+
+extension URL {
+    /// Whether the authority of the URL has a port, whatever `port` says. A port that does not fit in an `Int`
+    /// makes `port` nil. An empty port (`http://host:/`) is no port.
+    var hasPortInAuthority: Bool {
+        let utf8 = self.absoluteString.utf8
+        guard let schemeEnd = utf8.firstIndex(of: UInt8(ascii: ":")),
+            utf8[schemeEnd...].starts(with: "://".utf8)
+        else {
+            return false
+        }
+
+        // The authority ends at the start of the path, the query or the fragment.
+        var authority = utf8[utf8.index(schemeEnd, offsetBy: 3)...].prefix {
+            $0 != UInt8(ascii: "/") && $0 != UInt8(ascii: "?") && $0 != UInt8(ascii: "#")
+        }
+        if let userInfoEnd = authority.lastIndex(of: UInt8(ascii: "@")) {
+            authority = authority[authority.index(after: userInfoEnd)...]
+        }
+        if authority.first == UInt8(ascii: "[") {
+            // An IPv6 literal. Its colons are not the port separator, the one after the bracket is.
+            guard let hostEnd = authority.firstIndex(of: UInt8(ascii: "]")) else {
+                return false
+            }
+            authority = authority[authority.index(after: hostEnd)...]
+        } else if let portStart = authority.lastIndex(of: UInt8(ascii: ":")) {
+            authority = authority[portStart...]
+        } else {
+            return false
+        }
+        return authority.first == UInt8(ascii: ":") && authority.count > 1
     }
 }
 

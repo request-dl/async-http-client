@@ -804,17 +804,20 @@ final class AsyncAwaitEndToEndTests: XCTestCase {
             custom.redirectConfiguration = .custom { context in .follow(context.redirectRequest) }
 
             // The server controls the `Location` header: this must fail the request and not the process.
+            // The last one does not fit in an `Int`, so the URL has no port as far as `URL.port` goes.
             for configuration in [follow, custom] {
                 let client = HTTPClient(eventLoopGroupProvider: .singleton, configuration: configuration)
                 defer { XCTAssertNoThrow(try client.syncShutdown()) }
 
-                var request = HTTPClientRequest(url: "http://localhost:\(bin.port)/redirect/target")
-                request.headers.replaceOrAdd(name: "X-Target-Redirect-URL", value: "http://127.0.0.1:65536/")
+                for target in ["http://127.0.0.1:65536/", "http://127.0.0.1:99999999999999999999/"] {
+                    var request = HTTPClientRequest(url: "http://localhost:\(bin.port)/redirect/target")
+                    request.headers.replaceOrAdd(name: "X-Target-Redirect-URL", value: target)
 
-                await XCTAssertThrowsError(
-                    try await client.execute(request, deadline: .now() + .seconds(10))
-                ) {
-                    XCTAssertEqual($0 as? HTTPClientError, .invalidURL)
+                    await XCTAssertThrowsError(
+                        try await client.execute(request, deadline: .now() + .seconds(10))
+                    ) {
+                        XCTAssertEqual($0 as? HTTPClientError, .invalidURL, target)
+                    }
                 }
             }
         }
