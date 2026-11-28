@@ -1547,6 +1547,7 @@ final class HTTPEarlyResponseHandler: ChannelInboundHandler, Sendable {
     private let closeConnection: Bool
     private let responseEndDelay: TimeAmount?
     private let responseBody: String
+    private let chunkedEndDelay: TimeAmount?
 
     /// - Parameters:
     ///   - status: The response status
@@ -1554,16 +1555,20 @@ final class HTTPEarlyResponseHandler: ChannelInboundHandler, Sendable {
     ///   - responseEndDelay: If set, the response has a body, that is sent together with the response end
     ///     after this delay.
     ///   - responseBody: If set, the response has this body, whether or not there is a delay.
+    ///   - chunkedEndDelay: If set, the response is chunked: the head and the body are sent right away, and
+    ///     the end after this delay. The client has received (and can have consumed) the body before the end.
     init(
         status: HTTPResponseStatus,
         closeConnection: Bool,
         responseEndDelay: TimeAmount? = nil,
-        responseBody: String? = nil
+        responseBody: String? = nil,
+        chunkedEndDelay: TimeAmount? = nil
     ) {
         self.status = status
         self.closeConnection = closeConnection
         self.responseEndDelay = responseEndDelay
         self.responseBody = responseBody ?? (responseEndDelay == nil ? "" : "body")
+        self.chunkedEndDelay = chunkedEndDelay
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
@@ -1571,11 +1576,24 @@ final class HTTPEarlyResponseHandler: ChannelInboundHandler, Sendable {
 
         let body = ByteBuffer(string: self.responseBody)
         var head = HTTPResponseHead(version: .http1_1, status: self.status)
-        head.headers.add(name: "Content-Length", value: "\(body.readableBytes)")
+        if self.chunkedEndDelay != nil {
+            head.headers.add(name: "Transfer-Encoding", value: "chunked")
+        } else if self.status != .noContent {
+            head.headers.add(name: "Content-Length", value: "\(body.readableBytes)")
+        }
         if self.closeConnection {
             head.headers.add(name: "Connection", value: "close")
         }
         context.writeAndFlush(self.wrapOutboundOut(.head(head)), promise: nil)
+
+        if let chunkedEndDelay = self.chunkedEndDelay {
+            context.writeAndFlush(self.wrapOutboundOut(.body(.byteBuffer(body))), promise: nil)
+            let loopBoundContext = NIOLoopBound(context, eventLoop: context.eventLoop)
+            context.eventLoop.scheduleTask(in: chunkedEndDelay) {
+                loopBoundContext.value.writeAndFlush(self.wrapOutboundOut(.end(nil)), promise: nil)
+            }
+            return
+        }
 
         let loopBoundContext = NIOLoopBound(context, eventLoop: context.eventLoop)
         let sendEnd: @Sendable () -> Void = {

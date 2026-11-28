@@ -775,13 +775,6 @@ class HTTP1ClientChannelHandlerTests: XCTestCase {
                 XCTAssertEqual($0.headers.first(name: "content-length"), "10")
             }
         )
-        // We're going to immediately send the response head and end.
-        let responseHead = HTTPResponseHead(version: .http1_1, status: .ok)
-        XCTAssertNoThrow(try embedded.writeInbound(HTTPClientResponsePart.head(responseHead)))
-        embedded.read()
-
-        // Send the end and confirm the connection is still live.
-        XCTAssertNoThrow(try embedded.writeInbound(HTTPClientResponsePart.end(nil)))
         XCTAssertEqual(testUtils.connectionDelegate.hitConnectionClosed, 0)
         XCTAssertEqual(testUtils.connectionDelegate.hitConnectionReleased, 0)
 
@@ -804,8 +797,64 @@ class HTTP1ClientChannelHandlerTests: XCTestCase {
         XCTAssertEqual(testUtils.connectionDelegate.hitConnectionClosed, 1)
         XCTAssertEqual(testUtils.connectionDelegate.hitConnectionReleased, 0)
 
+        // The server has not answered when the end write fails, so the closed connection is the error.
         XCTAssertThrowsError(try requestBag.task.futureResult.wait()) { error in
-            XCTAssertTrue(error is FailEndHandler.Error)
+            XCTAssertEqual(error as? HTTPClientError, .remoteConnectionClosed)
+        }
+    }
+
+    func testHandlerClosesChannelIfResponseWithoutBodyCompletesBeforeTheUpload() throws {
+        let embedded = EmbeddedChannel()
+        let testUtils = try embedded.setupHTTP1Connection()
+
+        let finishStream = embedded.eventLoop.makePromise(of: Void.self)
+        let streamResult = embedded.eventLoop.makePromise(of: Void.self)
+        let request = try HTTPClient.Request(
+            url: "http://localhost/",
+            method: .POST,
+            body: .stream { writer in
+                let future = writer.write(.byteBuffer(.init(bytes: [0, 1]))).flatMap {
+                    finishStream.futureResult
+                }.flatMap {
+                    writer.write(.byteBuffer(.init(bytes: [2, 3])))
+                }
+                future.cascade(to: streamResult)
+                return future
+            }
+        )
+        let requestBag = try RequestBag(
+            request: request,
+            eventLoopPreference: .delegate(on: embedded.eventLoop),
+            task: .init(eventLoop: embedded.eventLoop, logger: testUtils.logger),
+            redirectHandler: nil,
+            connectionDeadline: .now() + .seconds(30),
+            requestOptions: .forTests(),
+            delegate: ResponseAccumulator(request: request)
+        )
+
+        testUtils.connection.executeRequest(requestBag)
+        XCTAssertNoThrow(try embedded.receiveHeadAndVerify { XCTAssertEqual($0.method, .POST) })
+        XCTAssertNoThrow(try embedded.receiveBodyAndVerify { XCTAssertEqual($0.readableBytes, 2) })
+
+        // The server answers at once and keeps the connection open: a 200 without a body.
+        let responseHead = HTTPResponseHead(version: .http1_1, status: .ok, headers: ["content-length": "0"])
+        XCTAssertNoThrow(try embedded.writeInbound(HTTPClientResponsePart.head(responseHead)))
+        embedded.read()
+        XCTAssertNoThrow(try embedded.writeInbound(HTTPClientResponsePart.end(nil)))
+
+        // The response is complete, and the delegate has nothing left to consume: the request is done, and the
+        // connection is closed. It is not reused with the rest of the request body still to be sent.
+        embedded.embeddedEventLoop.run()
+        XCTAssertNoThrow(try requestBag.task.futureResult.wait())
+        XCTAssertEqual(testUtils.connectionDelegate.hitConnectionClosed, 1)
+        XCTAssertEqual(testUtils.connectionDelegate.hitConnectionReleased, 0)
+
+        // The rest of the upload is not sent, and the stream is told.
+        finishStream.succeed(())
+        embedded.embeddedEventLoop.run()
+        XCTAssertNil(try embedded.readOutbound(as: HTTPClientRequestPart.self))
+        XCTAssertThrowsError(try streamResult.futureResult.wait()) {
+            XCTAssertEqual($0 as? HTTPClientError, .requestStreamCancelled)
         }
     }
 
