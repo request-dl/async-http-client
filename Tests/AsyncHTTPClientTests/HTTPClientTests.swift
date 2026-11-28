@@ -97,9 +97,31 @@ final class HTTPClientTests: XCTestCaseHTTPClientTestsBaseClass {
         XCTAssertNoThrow(try Request(url: "http://localhost:65535/"))
     }
 
+    func testRequestURLWithPortThatDoesNotFitInAnIntThrows() throws {
+        // `URL.port` is nil for these, which is not "no port": the request must not go to the default port.
+        for url in [
+            "http://127.0.0.1:99999999999999999999/",
+            "http://127.0.0.1:9223372036854775808",
+            "https://localhost:99999999999999999999/path?query=1#fragment",
+            "http://[::1]:99999999999999999999/",
+            "http://user:password@127.0.0.1:99999999999999999999/",
+            "http://user@localhost:99999999999999999999",
+        ] {
+            XCTAssertThrowsError(try Request(url: url), url) { error in
+                XCTAssertEqual(error as? HTTPClientError, .invalidURL, url)
+            }
+        }
+
+        // An empty port is no port, and a colon that does not start a port is not one either.
+        XCTAssertEqual(try Request(url: "http://127.0.0.1:/").port, 80)
+        XCTAssertEqual(try Request(url: "https://localhost:/path").port, 443)
+        XCTAssertEqual(try Request(url: "http://[::1]/").port, 80)
+        XCTAssertEqual(try Request(url: "http://user:password@localhost/a:99999999999999999999").port, 80)
+        XCTAssertEqual(try Request(url: "http://localhost/?redirect=http://host:99999999999999999999").port, 80)
+    }
+
     func testRedirectToPortOutOfRangeFailsTheRequest() throws {
         // A server controls the `Location` header, so this must fail the request and not the process.
-        let targetURL = "http://127.0.0.1:99999/"
         let followClient = HTTPClient(
             eventLoopGroupProvider: .shared(self.clientGroup),
             configuration: HTTPClient.Configuration(redirectConfiguration: .follow(max: 10, allowCycles: true))
@@ -116,15 +138,18 @@ final class HTTPClientTests: XCTestCaseHTTPClientTestsBaseClass {
         )
         defer { XCTAssertNoThrow(try customClient.syncShutdown()) }
 
-        for client in [followClient, customClient] {
-            let request = try Request(
-                url: self.defaultHTTPBinURLPrefix + "redirect/target",
-                method: .GET,
-                headers: ["X-Target-Redirect-URL": targetURL],
-                body: nil
-            )
-            XCTAssertThrowsError(try client.execute(request: request).wait()) { error in
-                XCTAssertEqual(error as? HTTPClientError, .invalidURL)
+        // The second one does not fit in an `Int`, so the URL has no port as far as `URL.port` goes.
+        for targetURL in ["http://127.0.0.1:99999/", "http://127.0.0.1:99999999999999999999/"] {
+            for client in [followClient, customClient] {
+                let request = try Request(
+                    url: self.defaultHTTPBinURLPrefix + "redirect/target",
+                    method: .GET,
+                    headers: ["X-Target-Redirect-URL": targetURL],
+                    body: nil
+                )
+                XCTAssertThrowsError(try client.execute(request: request).wait(), targetURL) { error in
+                    XCTAssertEqual(error as? HTTPClientError, .invalidURL, targetURL)
+                }
             }
         }
     }
