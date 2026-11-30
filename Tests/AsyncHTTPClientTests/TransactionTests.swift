@@ -304,6 +304,95 @@ final class TransactionTests: XCTestCase {
         }
     }
 
+    func testEarly2xxResponseEndCancelsTheExecutorWhileTheRequestBodyStreamIsOpen() {
+        XCTAsyncTest {
+            let loop = NIOAsyncTestingEventLoop()
+            defer { XCTAssertNoThrow(try loop.syncShutdownGracefully()) }
+
+            let streamWriter = AsyncSequenceWriter<ByteBuffer>()
+            var request = HTTPClientRequest(url: "https://localhost/")
+            request.method = .POST
+            request.body = .stream(streamWriter, length: .unknown)
+
+            let preparedRequest = try PreparedRequest(request)
+            let (transaction, responseTask) = await Transaction.makeWithResultTask(
+                request: preparedRequest,
+                preferredEventLoop: loop
+            )
+
+            let executor = MockRequestExecutor(eventLoop: loop)
+            executor.runRequest(transaction)
+            await loop.run()
+
+            transaction.resumeRequestBodyStream()
+            await streamWriter.demand()
+            streamWriter.write(ByteBuffer(string: "foo"))
+            XCTAssertNoThrow(try executor.receiveRequestBody { XCTAssertEqual($0, ByteBuffer(string: "foo")) })
+
+            // The server answers a 2xx early and completely, while the request body stream is still open.
+            transaction.receiveResponseHead(HTTPResponseHead(version: .http1_1, status: .noContent))
+            let response = try await responseTask.result.get()
+            XCTAssertEqual(response.status, .noContent)
+            XCTAssertFalse(executor.isCancelled)
+            transaction.receiveResponseEnd(nil, trailers: ["foo": "bar"])
+
+            // The upload is abandoned, as it is with the delegate API. The response stands.
+            XCTAssertTrue(executor.isCancelled)
+            let iterator = SharedIterator(response.body)
+            let part = try await iterator.next()
+            XCTAssertNil(part)
+            XCTAssertEqual(transaction.trailers, ["foo": "bar"])
+
+            // The late cancel the executor reports back, and the end of the stream, change nothing.
+            transaction.fail(HTTPClientError.cancelled)
+            XCTAssertEqual(transaction.trailers, ["foo": "bar"])
+        }
+    }
+
+    func testEarly2xxResponseEndCancelsTheExecutorWhileTheRequestBodyStreamIsPaused() {
+        XCTAsyncTest {
+            let loop = NIOAsyncTestingEventLoop()
+            defer { XCTAssertNoThrow(try loop.syncShutdownGracefully()) }
+
+            let streamWriter = AsyncSequenceWriter<ByteBuffer>()
+            var request = HTTPClientRequest(url: "https://localhost/")
+            request.method = .POST
+            request.body = .stream(streamWriter, length: .unknown)
+
+            let preparedRequest = try PreparedRequest(request)
+            let (transaction, responseTask) = await Transaction.makeWithResultTask(
+                request: preparedRequest,
+                preferredEventLoop: loop
+            )
+
+            let executor = MockRequestExecutor(eventLoop: loop)
+            executor.runRequest(transaction)
+            await loop.run()
+
+            transaction.resumeRequestBodyStream()
+            await streamWriter.demand()
+            // The channel is not writable: the write that follows leaves the body stream waiting for demand.
+            transaction.pauseRequestBodyStream()
+            streamWriter.write(ByteBuffer(string: "foo"))
+            XCTAssertNoThrow(try executor.receiveRequestBody { XCTAssertEqual($0, ByteBuffer(string: "foo")) })
+
+            transaction.receiveResponseHead(HTTPResponseHead(version: .http1_1, status: .ok))
+            let response = try await responseTask.result.get()
+            XCTAssertFalse(executor.isCancelled)
+            transaction.receiveResponseEnd(nil, trailers: nil)
+
+            // The response is complete. The waiting body stream is released with an error that it does not
+            // report, and the executor is cancelled.
+            XCTAssertTrue(executor.isCancelled)
+            let iterator = SharedIterator(response.body)
+            let part = try await iterator.next()
+            XCTAssertNil(part)
+
+            // A late resume of the request body stream, as the channel becoming writable again, does nothing.
+            transaction.resumeRequestBodyStream()
+        }
+    }
+
     func testRequestStreamCancelledAfterResponseEndKeepsTheResponse() {
         XCTAsyncTest {
             let loop = NIOAsyncTestingEventLoop()
