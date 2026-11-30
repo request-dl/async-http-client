@@ -315,11 +315,15 @@ extension Transaction: HTTPExecutableRequest {
             state.receiveResponseEnd(buffer, trailers: trailers)
         }
         switch receiveResponseEndAction {
-        case .finishResponseStream(let source, let finalResponse):
+        case .finishResponseStream(let source, let finalResponse, let cancelRequest):
             if let finalResponse = finalResponse {
                 _ = source.yield(contentsOf: finalResponse)
             }
             source.finish()
+            if let cancelRequest {
+                cancelRequest.executor.cancelRequest(self)
+                cancelRequest.bodyStreamContinuation?.resume(throwing: HTTPClientError.requestStreamCancelled)
+            }
 
         case .none:
             break
