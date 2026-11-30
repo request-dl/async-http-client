@@ -3764,6 +3764,45 @@ final class HTTPClientTests: XCTestCaseHTTPClientTestsBaseClass {
         }
     }
 
+    func testConnectionIsReusedIfServerAnswersAfterTheFullBodyWasSentButBeforeTheBodyStreamFinished() throws {
+        // The body has a known length and the writer has written all of it, but the future the body closure
+        // returned completes later. The server answers 204 or 201 as soon as it has read the last byte, so the
+        // answer reaches the client before the stream finishes. Everything was sent, so this is not an early
+        // answer: the connection goes back to the pool. With a limit of one connection, a second request on a
+        // new connection would be a lost keep-alive.
+        for status in [HTTPResponseStatus.noContent, .created] {
+            let connections = NIOLockedValueBox(0)
+            let bin = HTTPBin(.http1_1()) { _ in
+                connections.withLockedValue { $0 += 1 }
+                return HTTPAnswerAfterRequestEndHandler(status: status)
+            }
+            defer { XCTAssertNoThrow(try bin.shutdown()) }
+
+            var configuration = HTTPClient.Configuration()
+            configuration.connectionPool.concurrentHTTP1ConnectionsPerHostSoftLimit = 1
+            let client = HTTPClient(eventLoopGroupProvider: .shared(self.clientGroup), configuration: configuration)
+            defer { XCTAssertNoThrow(try client.syncShutdown()) }
+
+            let eventLoop = self.clientGroup.next()
+            var request = try HTTPClient.Request(url: "http://localhost:\(bin.port)/", method: .PUT)
+            request.body = .stream(length: 4) { writer in
+                writer.write(.byteBuffer(ByteBuffer(string: "1234"))).flatMap {
+                    eventLoop.scheduleTask(in: .milliseconds(300)) {}.futureResult
+                }
+            }
+
+            let delegate = HTTPEarlyResponseDelegate(headReceived: eventLoop.makePromise())
+            let result = try client.execute(request: request, delegate: delegate, eventLoop: .delegate(on: eventLoop))
+                .futureResult.wait()
+            XCTAssertEqual(result, status)
+            XCTAssertEqual(delegate.errors.count, 0, "status: \(status)")
+
+            let second = try HTTPClient.Request(url: "http://localhost:\(bin.port)/", method: .GET)
+            XCTAssertNoThrow(try client.execute(request: second, deadline: .now() + .seconds(5)).wait())
+            XCTAssertEqual(connections.withLockedValue { $0 }, 1, "status: \(status)")
+        }
+    }
+
     func testConnectionIsReleasedIfServerAnswersEarlyWithBodyAndKeepsTheConnectionOpen() throws {
         // The server answers with a keep-alive 200 that has a body as soon as it has the request head, and
         // keeps reading. The request body stream is still open when the delegate has consumed the response.

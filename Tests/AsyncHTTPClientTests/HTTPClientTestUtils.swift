@@ -1859,3 +1859,27 @@ final class BasicInboundTrafficShapingHandler: ChannelDuplexHandler {
         }
     }
 }
+
+/// Reads the whole request, including its end, and only then answers with a keep-alive response that has no
+/// body. A server that answers a `PUT` with 204 or a `POST` with 201 once it has all the bytes behaves like this.
+final class HTTPAnswerAfterRequestEndHandler: ChannelInboundHandler, Sendable {
+    typealias InboundIn = HTTPServerRequestPart
+    typealias OutboundOut = HTTPServerResponsePart
+
+    private let status: HTTPResponseStatus
+
+    init(status: HTTPResponseStatus) {
+        self.status = status
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        guard case .end = self.unwrapInboundIn(data) else { return }
+
+        var head = HTTPResponseHead(version: .http1_1, status: self.status)
+        if self.status != .noContent {
+            head.headers.add(name: "Content-Length", value: "0")
+        }
+        context.write(self.wrapOutboundOut(.head(head)), promise: nil)
+        context.writeAndFlush(self.wrapOutboundOut(.end(nil)), promise: nil)
+    }
+}

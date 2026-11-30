@@ -581,7 +581,7 @@ final class HTTP1ClientChannelHandler: ChannelDuplexHandler {
             self.runTimeoutAction(timeoutAction, context: context)
         }
 
-        let action = self.state.requestCancelled(closeConnection: true)
+        let action = self.state.requestCancelled(closeConnection: true, keepConnectionIfRequestIsComplete: true)
         self.run(action, context: context)
     }
 }
