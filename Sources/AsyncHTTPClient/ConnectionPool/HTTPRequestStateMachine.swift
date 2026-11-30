@@ -441,6 +441,16 @@ struct HTTPRequestStateMachine {
             // HTTP/2 multiplexer.
             return .failRequest(error, .none)
 
+        case .running(.streaming(let expectedBodyLength?, let sentBodyBytes, _), .endReceived)
+        where expectedBodyLength == sentBodyBytes:
+            // The response is complete and every byte the head announced was written. Only the end of the
+            // request body stream is missing, and with a `content-length` it puts nothing on the wire. The
+            // cancel comes from a request that has already succeeded, so finish the request the way
+            // `requestStreamFinished` does and let the connection be reused. When the server has answered
+            // before the body was all sent, the connection is still closed below.
+            self.state = .finished
+            return .sendRequestEnd(trailers: nil, nil, .requestDone)
+
         case .running:
             let error = HTTPClientError.cancelled
             self.state = .failed(error)
