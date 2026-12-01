@@ -126,7 +126,8 @@ extension HTTPConnectionPool.ConnectionFactory {
                     logger: logger,
                     streamChannelDebugInitializer:
                         self.clientConfiguration.http2StreamChannelDebugInitializer,
-                    setup: setup
+                    setup: setup,
+                    settingsDeadline: deadline
                 ).whenComplete { result in
                     switch result {
                     case .success((let connection, let maximumStreams)):
