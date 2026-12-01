@@ -17,6 +17,7 @@ import NIOConcurrencyHelpers
 import NIOCore
 import NIOFoundationCompat
 import NIOHTTP1
+import NIOHTTP2
 import NIOPosix
 import NIOSSL
 import XCTest
@@ -35,6 +36,64 @@ private func makeDefaultHTTPClient(
         configuration: config,
         backgroundActivityLogger: Logger(label: "HTTPClient", factory: StreamLogHandler.standardOutput(label:))
     )
+}
+
+/// The server answers with a 2xx as soon as it has the request head and keeps reading, while the request
+/// body is still being written (parked after one part, or writing until a write fails). The client allows
+/// one connection (HTTP/1.1) or one stream (HTTP/2), so the next request only runs if the first one released
+/// it. Both requests have a deadline: without the release the second one fails with `deadlineExceeded`.
+@available(macOS 10.15, iOS 13.0, watchOS 6.0, tvOS 13.0, *)
+private func assertEarlyResponseReleasesTheConnection(
+    _ mode: HTTPBin<HTTPEarlyResponseHandler>.Mode,
+    status: HTTPResponseStatus,
+    keepWriting: Bool,
+    file: StaticString = #filePath,
+    line: UInt = #line
+) async throws {
+    let scheme: String
+    switch mode {
+    case .http2: scheme = "https"
+    case .http1_1, .refuse: scheme = "http"
+    }
+    let bin = HTTPBin(mode) { _ in HTTPEarlyResponseHandler(status: status, closeConnection: false) }
+    defer { XCTAssertNoThrow(try bin.shutdown(), file: file, line: line) }
+
+    // Declared before the client, so that the client is shut down first: a stream that ends while the client
+    // still holds its connection is not what this test is about.
+    let (stream, continuation) = AsyncStream<ByteBuffer>.makeStream()
+    defer { continuation.finish() }
+    continuation.yield(ByteBuffer(string: "1234"))
+    let writer: Task<Void, Never>? =
+        keepWriting
+        ? Task {
+            while !Task.isCancelled {
+                continuation.yield(ByteBuffer(string: "1234"))
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+        } : nil
+    defer { writer?.cancel() }
+
+    var configuration = HTTPClient.Configuration()
+    configuration.tlsConfiguration = .clientDefault
+    configuration.tlsConfiguration?.certificateVerification = .none
+    configuration.httpVersion = .automatic
+    configuration.connectionPool.concurrentHTTP1ConnectionsPerHostSoftLimit = 1
+    let client = HTTPClient(eventLoopGroupProvider: .singleton, configuration: configuration)
+    defer { XCTAssertNoThrow(try client.syncShutdown(), file: file, line: line) }
+
+    var request = HTTPClientRequest(url: "\(scheme)://localhost:\(bin.port)/")
+    request.method = .POST
+    request.body = .stream(stream, length: .unknown)
+
+    let first = try await client.execute(request, deadline: .now() + .seconds(5))
+    XCTAssertEqual(first.status, status, "keepWriting: \(keepWriting)", file: file, line: line)
+    _ = try await first.body.collect(upTo: 1024)
+
+    let second = try await client.execute(
+        HTTPClientRequest(url: "\(scheme)://localhost:\(bin.port)/"),
+        deadline: .now() + .seconds(5)
+    )
+    XCTAssertEqual(second.status, status, "keepWriting: \(keepWriting)", file: file, line: line)
 }
 
 @available(macOS 10.15, iOS 13.0, watchOS 6.0, tvOS 13.0, *)
@@ -58,6 +117,34 @@ final class AsyncAwaitEndToEndTests: XCTestCase {
         XCTAssertNotNil(self.serverGroup)
         XCTAssertNoThrow(try self.serverGroup.syncShutdownGracefully())
         self.serverGroup = nil
+    }
+
+    func testEarlyResponseReleasesTheConnection_http1() {
+        XCTAsyncTest {
+            for status in [HTTPResponseStatus.noContent, .ok] {
+                for keepWriting in [false, true] {
+                    try await assertEarlyResponseReleasesTheConnection(
+                        .http1_1(),
+                        status: status,
+                        keepWriting: keepWriting
+                    )
+                }
+            }
+        }
+    }
+
+    func testEarlyResponseReleasesTheStream_http2() {
+        XCTAsyncTest {
+            for status in [HTTPResponseStatus.noContent, .ok] {
+                for keepWriting in [false, true] {
+                    try await assertEarlyResponseReleasesTheConnection(
+                        .http2(settings: [.init(parameter: .maxConcurrentStreams, value: 1)]),
+                        status: status,
+                        keepWriting: keepWriting
+                    )
+                }
+            }
+        }
     }
 
     func testSimpleGet() {
