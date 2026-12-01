@@ -303,10 +303,14 @@ final class RequestBag<Delegate: HTTPClientResponseDelegate & Sendable>: Sendabl
         case .none:
             break
 
-        case .signalBodyDemand(let executor):
+        case .signalBodyDemand(let executor, let writePromise):
+            // The request body stream is abandoned for the redirect, as `writeNextRequestPart0` tells
+            // every later write.
+            writePromise?.fail(HTTPClientError.cancelled)
             executor.demandResponseBodyStream(self)
 
-        case .redirect(let executor, let handler, let head, let newURL):
+        case .redirect(let executor, let handler, let head, let newURL, let writePromise):
+            writePromise?.fail(HTTPClientError.cancelled)
             self.deliverMetrics(error: nil)
             self.loopBoundState.value.redirectTask = handler.redirect(
                 head: head,
@@ -445,8 +449,9 @@ final class RequestBag<Delegate: HTTPClientResponseDelegate & Sendable>: Sendabl
                 self.task.promise.fail(error)
             }
 
-        case .failTask(let error, let executor):
+        case .failTask(let error, let executor, let writePromise):
             executor?.cancelRequest(self)
+            writePromise?.fail(error)
             self.failTask0(error)
         case .requestMoreFromExecutor(let executor):
             executor.demandResponseBodyStream(self)
@@ -472,9 +477,10 @@ final class RequestBag<Delegate: HTTPClientResponseDelegate & Sendable>: Sendabl
 
     private func executeFailAction0(_ action: RequestBag<Delegate>.StateMachine.FailAction) {
         switch action {
-        case .failTask(let error, let scheduler, let executor):
+        case .failTask(let error, let scheduler, let executor, let writePromise):
             scheduler?.cancelRequest(self)
             executor?.cancelRequest(self)
+            writePromise?.fail(error)
             self.failTask0(error)
         case .cancelExecutor(let executor):
             executor.cancelRequest(self)
