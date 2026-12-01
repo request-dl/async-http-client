@@ -319,12 +319,10 @@ final class RequestBag<Delegate: HTTPClientResponseDelegate & Sendable>: Sendabl
         case .none:
             break
 
-        case .signalBodyDemand(let executor, let writePromise):
-            writePromise?.fail(HTTPClientError.cancelled)
+        case .signalBodyDemand(let executor):
             executor.demandResponseBodyStream(self)
 
-        case .redirect(let executor, let handler, let head, let newURL, let writePromise):
-            writePromise?.fail(HTTPClientError.cancelled)
+        case .redirect(let executor, let handler, let head, let newURL):
             self.loopBoundState.value.redirectTask = handler.redirect(
                 status: head.status,
                 to: newURL,
