@@ -233,7 +233,10 @@ struct HTTP1ConnectionStateMachine {
         }
     }
 
-    mutating func requestCancelled(closeConnection: Bool) -> Action {
+    /// - Parameter keepConnectionIfRequestIsComplete: If the response is complete and the whole request body was
+    ///   sent, the request is finished instead of cancelled, and the connection is not closed because of
+    ///   `closeConnection`. It is closed in every other case.
+    mutating func requestCancelled(closeConnection: Bool, keepConnectionIfRequestIsComplete: Bool = false) -> Action {
         switch self.state {
         case .initialized:
             fatalError(
@@ -251,7 +254,11 @@ struct HTTP1ConnectionStateMachine {
         case .inRequest(var requestStateMachine, let close):
             return self.avoidingStateMachineCoW { state -> Action in
                 let action = requestStateMachine.requestCancelled()
-                state = .inRequest(requestStateMachine, close: close || closeConnection)
+                var closeAfterRequest = close || closeConnection
+                if keepConnectionIfRequestIsComplete, case .sendRequestEnd(_, _, .requestDone) = action {
+                    closeAfterRequest = close
+                }
+                state = .inRequest(requestStateMachine, close: closeAfterRequest)
                 return state.modify(with: action)
             }
 

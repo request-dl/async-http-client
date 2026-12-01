@@ -840,6 +840,77 @@ class HTTPRequestStateMachineTests: XCTestCase {
         XCTAssertEqual(state.channelInactive(), .wait)
     }
 
+    /// A request whose answer is complete (204) and whose announced body was all written, but whose body
+    /// stream has not finished yet.
+    private func makeStateWithCompleteAnswerAfterFullBody(
+        body: RequestFramingMetadata.Body,
+        written: Int,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) -> HTTPRequestStateMachine {
+        var state = HTTPRequestStateMachine(isChannelWritable: true)
+        let requestHead = HTTPRequestHead(version: .http1_1, method: .PUT, uri: "/")
+        let metadata = RequestFramingMetadata(connectionClose: false, body: body)
+        XCTAssertEqual(
+            state.startRequest(head: requestHead, metadata: metadata),
+            .sendRequestHead(requestHead, sendEnd: false),
+            file: file,
+            line: line
+        )
+        XCTAssertEqual(
+            state.headSent(),
+            .notifyRequestHeadSendSuccessfully(resumeRequestBodyStream: true, startIdleTimer: false),
+            file: file,
+            line: line
+        )
+        let part = IOData.byteBuffer(ByteBuffer(bytes: Array(repeating: 1, count: written)))
+        XCTAssertEqual(
+            state.requestStreamPartReceived(part, promise: nil),
+            .sendBodyPart(part, nil),
+            file: file,
+            line: line
+        )
+        let responseHead = HTTPResponseHead(version: .http1_1, status: .noContent)
+        XCTAssertEqual(
+            state.channelRead(.head(responseHead)),
+            .forwardResponseHead(responseHead, pauseRequestBodyStream: false),
+            file: file,
+            line: line
+        )
+        XCTAssertEqual(
+            state.channelRead(.end(nil)),
+            .forwardResponseEnd(.none, [], nil),
+            file: file,
+            line: line
+        )
+        return state
+    }
+
+    func testCancelAfterCompleteAnswerAndFullFixedSizeBodyFinishesTheRequest() {
+        // Everything announced was written. The request end puts nothing on the wire, so the exchange is done
+        // and the connection can be reused.
+        var state = self.makeStateWithCompleteAnswerAfterFullBody(body: .fixedSize(4), written: 4)
+        XCTAssertEqual(state.requestCancelled(), .sendRequestEnd(trailers: nil, nil, .requestDone))
+        // The writer finishing afterwards is rejected, as for any other finished request.
+        XCTAssertEqual(
+            state.requestStreamFinished(trailers: nil, promise: nil),
+            .failSendStreamFinished(HTTPClientError.requestStreamCancelled, nil)
+        )
+        XCTAssertEqual(state.requestCancelled(), .wait)
+    }
+
+    func testCancelAfterCompleteAnswerAndIncompleteFixedSizeBodyClosesTheConnection() {
+        var state = self.makeStateWithCompleteAnswerAfterFullBody(body: .fixedSize(12), written: 4)
+        state.requestCancelled().assertFailRequest(HTTPClientError.cancelled, .close(nil))
+    }
+
+    func testCancelAfterCompleteAnswerAndChunkedBodyClosesTheConnection() {
+        // The end of a chunked body is a chunk on the wire, and the state machine cannot know that the
+        // body is complete.
+        var state = self.makeStateWithCompleteAnswerAfterFullBody(body: .stream, written: 4)
+        state.requestCancelled().assertFailRequest(HTTPClientError.cancelled, .close(nil))
+    }
+
     /// A request that streams its body has received a complete 200 response with a
     /// `content-length: 0` header, while the body is still being uploaded.
     private func makeStateWithCompleteEarly200ResponseWhileUploading(

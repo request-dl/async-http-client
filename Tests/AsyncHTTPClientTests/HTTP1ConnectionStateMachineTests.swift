@@ -276,6 +276,44 @@ class HTTP1ConnectionStateMachineTests: XCTestCase {
         )
     }
 
+    func testCancelAfterCompleteAnswerAndFullBodyKeepsTheConnectionOnlyIfAsked() {
+        for keepConnection in [true, false] {
+            var state = HTTP1ConnectionStateMachine()
+            XCTAssertEqual(state.channelActive(isWritable: true), .fireChannelActive)
+
+            let requestHead = HTTPRequestHead(
+                version: .http1_1,
+                method: .PUT,
+                uri: "/",
+                headers: ["content-length": "4"]
+            )
+            let metadata = RequestFramingMetadata(connectionClose: false, body: .fixedSize(4))
+            XCTAssertEqual(
+                state.runNewRequest(head: requestHead, metadata: metadata),
+                .sendRequestHead(requestHead, sendEnd: false)
+            )
+            XCTAssertEqual(
+                state.headSent(),
+                .notifyRequestHeadSendSuccessfully(resumeRequestBodyStream: true, startIdleTimer: false)
+            )
+            let part = IOData.byteBuffer(ByteBuffer(bytes: [0, 1, 2, 3]))
+            XCTAssertEqual(state.requestStreamPartReceived(part, promise: nil), .sendBodyPart(part, nil))
+            let responseHead = HTTPResponseHead(version: .http1_1, status: .noContent)
+            XCTAssertEqual(
+                state.channelRead(.head(responseHead)),
+                .forwardResponseHead(responseHead, pauseRequestBodyStream: false)
+            )
+            XCTAssertEqual(state.channelRead(.end(nil)), .forwardResponseEnd(.none, [], nil))
+
+            // The handler's cancel keeps the connection. A shutdown request sends the end and then closes.
+            XCTAssertEqual(
+                state.requestCancelled(closeConnection: true, keepConnectionIfRequestIsComplete: keepConnection),
+                .sendRequestEnd(trailers: nil, nil, keepConnection ? .informConnectionIsIdle : .close),
+                "keepConnection: \(keepConnection)"
+            )
+        }
+    }
+
     func testNewRequestAfterErrorHappened() {
         var state = HTTP1ConnectionStateMachine()
         XCTAssertEqual(state.channelActive(isWritable: false), .fireChannelActive)
