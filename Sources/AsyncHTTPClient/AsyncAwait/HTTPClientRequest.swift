@@ -78,10 +78,9 @@ extension HTTPClientRequest {
     /// are already entirely in memory.
     ///
     /// A server can answer before it has read the whole body. For a status of 300 or above, and for a 2xx as
-    /// well, the request ends as soon as the response is complete and its body was consumed. The rest of the
-    /// body is not sent: the connection is closed (HTTP/1.1) or the stream is reset (HTTP/2). A streamed body
-    /// that is still being written is told by a failing write with ``HTTPClientError/requestStreamCancelled``,
-    /// and the request returns the response and does not throw.
+    /// well, the request ends as soon as the response is complete. The rest of the body is not sent: the
+    /// connection is closed (HTTP/1.1) or the stream is reset (HTTP/2). The body sequence is not read any
+    /// further, and the request returns the response and does not throw.
     public struct Body: Sendable {
         @usableFromInline
         internal enum Mode: Sendable {
