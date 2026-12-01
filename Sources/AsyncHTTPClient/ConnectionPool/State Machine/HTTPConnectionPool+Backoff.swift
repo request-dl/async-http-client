@@ -14,6 +14,11 @@
 
 import NIOCore
 import NIOSOCKS
+import NIOSSL
+
+#if canImport(Network)
+import Security
+#endif
 
 #if canImport(Darwin)
 import func Darwin.pow
@@ -28,13 +33,52 @@ import func Glibc.pow
 extension HTTPConnectionPool {
     /// Whether a connection attempt failed in a way that retrying the same attempt cannot fix.
     ///
-    /// A SOCKS proxy that rejected our credentials, or that offers no authentication method we can use,
-    /// will do so again, so retrying would only hammer the proxy (and could lock the account) until the
-    /// requests time out. Such failures are reported to the waiting requests right away,
-    /// as if `retryConnectionEstablishment` was `false`.
+    /// Such failures are reported to the waiting requests right away, as if `retryConnectionEstablishment`
+    /// was `false`. They are:
+    ///
+    /// - A SOCKS proxy that rejected our credentials, or that offers no authentication method we can use.
+    ///   Retrying would only hammer the proxy (and could lock the account) until the requests time out.
+    /// - A TLS handshake that the client or the server refused: a certificate that fails verification, a
+    ///   host name that does not match, no common protocol version. The same server gives the same answer,
+    ///   so retrying only repeats the handshake until the connect timeout and then reports a timeout.
+    /// - An ALPN answer the client cannot use.
+    ///
+    /// A connection that is reset or closed during the handshake stays a transient failure.
     static func isPermanentConnectionFailure(_ error: Error) -> Bool {
-        error is SOCKSError.AuthenticationFailed || error is SOCKSError.NoValidAuthenticationMethod
+        switch error {
+        case is SOCKSError.AuthenticationFailed, is SOCKSError.NoValidAuthenticationMethod:
+            return true
+        case NIOSSLError.handshakeFailed(.sslError), NIOSSLError.handshakeFailed(.invalidSNIName):
+            return true
+        case let error as NIOSSLExtraError:
+            return error == .failedToValidateHostname || error == .serverHostnameImpossibleToMatch
+                || error == .cannotUseIPAddressInSNI || error == .invalidSNIHostname
+        case let error as HTTPClientError:
+            return error.isServerOfferedUnsupportedApplicationProtocol
+        default:
+            #if canImport(Network)
+            if let error = error as? HTTPClient.NWTLSError {
+                return Self.permanentNetworkFrameworkTLSStatuses.contains(error.status)
+            }
+            #endif
+            return false
+        }
     }
+
+    #if canImport(Network)
+    /// The statuses of a TLS handshake on Network.framework that a new attempt would get again: a refused
+    /// certificate on either side, a failed negotiation, and App Transport Security refusals.
+    static let permanentNetworkFrameworkTLSStatuses: Set<OSStatus> = [
+        errSSLXCertChainInvalid, errSSLBadCert, errSSLUnknownRootCert, errSSLNoRootCert, errSSLCertExpired,
+        errSSLCertNotYetValid, errSSLHostNameMismatch, errSSLHandshakeFail, errSSLPeerHandshakeFail,
+        errSSLPeerBadCert, errSSLPeerUnsupportedCert, errSSLPeerCertRevoked, errSSLPeerCertExpired,
+        errSSLPeerCertUnknown, errSSLPeerUnknownCA, errSSLPeerAccessDenied, errSSLPeerProtocolVersion,
+        errSSLPeerInsufficientSecurity, errSSLBadConfiguration, errSSLATSViolation,
+        errSSLATSMinimumVersionViolation, errSSLATSCiphersuiteViolation, errSSLATSMinimumKeySizeViolation,
+        errSSLATSLeafCertificateHashAlgorithmViolation, errSSLATSCertificateHashAlgorithmViolation,
+        errSSLATSCertificateTrustViolation,
+    ]
+    #endif
 
     /// Calculates the delay for the next connection attempt after the given number of failed `attempts`.
     ///
