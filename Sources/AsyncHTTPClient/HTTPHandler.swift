@@ -787,6 +787,9 @@ public protocol HTTPClientResponseDelegate: AnyObject, Sendable {
     /// Called on the event loop of the task that received the redirect, before
     /// ``HTTPClientResponseDelegate/didVisitURL(task:_:_:)-2el9y`` is called for the target.
     ///
+    /// Cancelling the task from here stops the redirect: the request isn't sent, and the task fails
+    /// with the error of the cancellation.
+    ///
     /// By default, this does nothing.
     ///
     /// - parameters:
@@ -982,6 +985,7 @@ extension HTTPClient {
 
         struct State: Sendable {
             var isCancelled: Bool
+            var cancellationError: (any Error)?
             var taskDelegate: HTTPClientTaskDelegate?
         }
 
@@ -989,6 +993,11 @@ extension HTTPClient {
 
         var isCancelled: Bool {
             self.state.withLockedValue { $0.isCancelled }
+        }
+
+        /// The error of the first cancellation of this task, if any.
+        var cancellationError: (any Error)? {
+            self.state.withLockedValue { $0.cancellationError }
         }
 
         var taskDelegate: HTTPClientTaskDelegate? {
@@ -1018,7 +1027,7 @@ extension HTTPClient {
             self.logger = logger
             self.tracing = tracing
             self.makeOrGetFileIOThreadPool = makeOrGetFileIOThreadPool
-            self.state = NIOLockedValueBox(State(isCancelled: false, taskDelegate: nil))
+            self.state = NIOLockedValueBox(State(isCancelled: false, cancellationError: nil, taskDelegate: nil))
         }
 
         static func failedTask(
@@ -1080,6 +1089,7 @@ extension HTTPClient {
         public func fail(reason error: Error) {
             let taskDelegate = self.state.withLockedValue { state in
                 state.isCancelled = true
+                state.cancellationError = state.cancellationError ?? error
                 return state.taskDelegate
             }
 

@@ -621,6 +621,54 @@ final class HTTPClientTests: XCTestCaseHTTPClientTestsBaseClass {
         XCTAssertEqual(result, [nil, "hop=/ok", "/ok"])
     }
 
+    func testCancellingInsideWillFollowRedirectDoesNotSendTheRedirect() throws {
+        struct CancelledByDelegate: Error {}
+
+        final class Canceller: HTTPClientResponseDelegate {
+            typealias Response = Void
+
+            struct Events {
+                var task: HTTPClient.Task<Void>?
+                var requestHeadsSent = 0
+                var errors: [any Error] = []
+            }
+
+            let events = NIOLockedValueBox(Events())
+
+            func didSendRequestHead(task: HTTPClient.Task<Response>, _ head: HTTPRequestHead) {
+                self.events.withLockedValue {
+                    $0.task = task
+                    $0.requestHeadsSent += 1
+                }
+            }
+
+            func willFollowRedirect(request: inout HTTPClient.Request) {
+                self.events.withLockedValue { $0.task }?.fail(reason: CancelledByDelegate())
+            }
+
+            func didReceiveError(task: HTTPClient.Task<Response>, _ error: Error) {
+                self.events.withLockedValue { $0.errors.append(error) }
+            }
+
+            func didFinishRequest(task: HTTPClient.Task<Response>) throws {}
+        }
+
+        let port = self.defaultHTTPBin.port
+        let localClient = HTTPClient(eventLoopGroupProvider: .shared(self.clientGroup))
+        defer { XCTAssertNoThrow(try localClient.syncShutdown()) }
+
+        let delegate = Canceller()
+        let request = try HTTPClient.Request(url: "http://localhost:\(port)/redirect/302")
+        XCTAssertThrowsError(try localClient.execute(request: request, delegate: delegate).wait()) {
+            XCTAssertTrue($0 is CancelledByDelegate, "unexpected error: \($0)")
+        }
+
+        let events = delegate.events.withLockedValue { $0 }
+        XCTAssertEqual(events.requestHeadsSent, 1)
+        XCTAssertEqual(events.errors.count, 1)
+        XCTAssertTrue(events.errors.first is CancelledByDelegate)
+    }
+
     func testCustomRedirectHandlerCanRefuseRedirectWithLargeBodyOverDelegateBasedExecute() throws {
         // End-to-end version of `RequestBagTests
         // .testRedirectStrategyDoesNotFollowWithLargeAnnouncedBodyDeliversResponseNormally`:
