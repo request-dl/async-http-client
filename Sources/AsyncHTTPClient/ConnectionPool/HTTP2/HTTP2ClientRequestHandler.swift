@@ -279,7 +279,13 @@ final class HTTP2ClientRequestHandler: ChannelDuplexHandler {
             self.runTimeoutAction(.clearIdleWriteTimeoutTimer, context: context)
             request.receiveResponseEnd(finalParts, trailers: trailers)
             request.fail(HTTPClientError.requestStreamCancelled)
-            context.close(promise: nil)
+            // The server may have reset the stream in the same read that carried the response end.
+            // Closing only after that read means a stream the server already reset isn't reset again
+            // (RFC 9113, section 5.4.2).
+            self.eventLoop.assumeIsolated().execute {
+                guard let context = self.channelContext, context.channel.isActive else { return }
+                context.close(promise: nil)
+            }
 
         case .failSendBodyPart(let error, let writePromise), .failSendStreamFinished(let error, let writePromise):
             writePromise?.fail(error)
