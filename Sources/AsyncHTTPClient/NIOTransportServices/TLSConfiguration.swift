@@ -20,6 +20,7 @@ import FoundationEssentials
 import Foundation
 #endif
 import Dispatch
+import Logging
 import Network
 import NIOCore
 import NIOSSL
@@ -85,14 +86,16 @@ extension TLSConfiguration {
     func getNWProtocolTLSOptions(
         on eventLoop: EventLoop,
         serverNameIndicatorOverride: String?,
-        customVerification: (@Sendable (SecTrust, @escaping @Sendable (Bool) -> Void) -> Void)? = nil
+        customVerification: (@Sendable (SecTrust, @escaping @Sendable (Bool) -> Void) -> Void)? = nil,
+        logger: Logger
     ) -> EventLoopFuture<NWProtocolTLS.Options> {
         let promise = eventLoop.makePromise(of: NWProtocolTLS.Options.self)
         Self.tlsDispatchQueue.async {
             do {
                 let options = try self.getNWProtocolTLSOptions(
                     serverNameIndicatorOverride: serverNameIndicatorOverride,
-                    customVerification: customVerification
+                    customVerification: customVerification,
+                    logger: logger
                 )
                 promise.succeed(options)
             } catch {
@@ -110,7 +113,8 @@ extension TLSConfiguration {
     /// - Returns: Equivalent NWProtocolTLS Options
     func getNWProtocolTLSOptions(
         serverNameIndicatorOverride: String?,
-        customVerification: (@Sendable (SecTrust, @escaping @Sendable (Bool) -> Void) -> Void)? = nil
+        customVerification: (@Sendable (SecTrust, @escaping @Sendable (Bool) -> Void) -> Void)? = nil,
+        logger: Logger = HTTPClient.loggingDisabled
     ) throws -> NWProtocolTLS.Options {
         let options = NWProtocolTLS.Options()
 
@@ -239,7 +243,10 @@ extension TLSConfiguration {
                         dispatchPrecondition(condition: .onQueue(Self.tlsDispatchQueue))
                         SecTrustEvaluateAsyncWithError(trust, Self.tlsDispatchQueue) { _, result, error in
                             if let error = error {
-                                print("Trust failed: \(error.localizedDescription)")
+                                logger.debug(
+                                    "trust evaluation failed",
+                                    metadata: ["ahc-error": "\(error.localizedDescription)"]
+                                )
                             }
                             sec_protocol_verify_complete(result)
                         }
