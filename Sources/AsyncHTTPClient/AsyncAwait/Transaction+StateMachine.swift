@@ -162,6 +162,17 @@ extension Transaction {
                     return .failResponseStream(source, error, context.executor, bodyStreamContinuation: nil)
                 }
 
+            case .executing(let context, let requestStreamState, .finished(let trailers))
+            where (error as? HTTPClientError) == .requestStreamCancelled:
+                // The response is complete. The executor won't take any more request body parts,
+                // because the server answered with a status >= 300 or closed the connection. The
+                // response stands. Only the request body stream is over.
+                self.state = .finished(.success(trailers))
+                if case .paused(.some(let bodyStreamContinuation)) = requestStreamState {
+                    return .failRequestStreamContinuation(bodyStreamContinuation, error, context.executor)
+                }
+                return .none
+
             case .executing(let context, let requestStreamState, .finished):
                 // an error occured after full response received, but before the full request was sent
                 self.state = .finished(.failure(error))
@@ -507,7 +518,15 @@ extension Transaction {
         }
 
         enum ReceiveResponseEndAction {
-            case finishResponseStream(TransactionBody.Source, finalBody: CircularBuffer<ByteBuffer>?)
+            /// Finish the response stream. The request body stream is not finished if `cancelRequest` is set: the
+            /// upload is abandoned, the executor must be cancelled or it keeps the connection (HTTP/1.1) or the
+            /// stream (HTTP/2) until the server closes it, and the continuation of a paused body stream, if any,
+            /// must be resumed with `requestStreamCancelled`.
+            case finishResponseStream(
+                TransactionBody.Source,
+                finalBody: CircularBuffer<ByteBuffer>?,
+                cancelRequest: (executor: HTTPRequestExecutor, bodyStreamContinuation: CheckedContinuation<Void, Error>?)?
+            )
             case none
         }
 
@@ -528,10 +547,28 @@ extension Transaction {
                 switch requestState {
                 case .finished:
                     self.state = .finished(.success(trailers))
-                case .paused, .producing, .requestHeadSent, .endForwarded:
+                    return .finishResponseStream(source, finalBody: newChunks, cancelRequest: nil)
+                case .endForwarded:
+                    // The whole body was handed to the executor. The request ends when its end was written.
                     self.state = .executing(context, requestState, .finished(trailers))
+                    return .finishResponseStream(source, finalBody: newChunks, cancelRequest: nil)
+                case .paused(let continuation):
+                    // The response is complete and the request body stream is not finished: the response
+                    // stands and the upload is abandoned. This is what the delegate API (`RequestBag`) does.
+                    self.state = .finished(.success(trailers))
+                    return .finishResponseStream(
+                        source,
+                        finalBody: newChunks,
+                        cancelRequest: (context.executor, continuation)
+                    )
+                case .producing, .requestHeadSent:
+                    self.state = .finished(.success(trailers))
+                    return .finishResponseStream(
+                        source,
+                        finalBody: newChunks,
+                        cancelRequest: (context.executor, nil)
+                    )
                 }
-                return .finishResponseStream(source, finalBody: newChunks)
 
             case .finished:
                 // the request failed or was cancelled before, we can ignore all events

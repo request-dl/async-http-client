@@ -243,25 +243,6 @@ final class RequestBag<Delegate: HTTPClientResponseDelegate & Sendable>: Sendabl
             }
             writer.finishRequestBodyStream(trailers: nil, request: self, promise: promise)
 
-        case .forwardStreamFinishedAndSucceedTask(let writer, let writerPromise):
-            let promise = writerPromise ?? self.task.eventLoop.makePromise(of: Void.self)
-            promise.futureResult.whenComplete { result in
-                switch result {
-                case .success:
-                    self.delegate.didSendRequest(task: self.task)
-                    do {
-                        let response = try self.delegate.didFinishRequest(task: self.task)
-                        self.task.promise.succeed(response)
-                    } catch {
-                        self.task.promise.fail(error)
-                    }
-
-                case .failure(let error):
-                    self.task.promise.fail(error)
-                }
-            }
-            writer.finishRequestBodyStream(trailers: nil, request: self, promise: promise)
-
         case .forwardStreamFailureAndFailTask(let writer, let error, let promise):
             writer.cancelRequest(self)
             promise?.fail(error)
@@ -349,7 +330,9 @@ final class RequestBag<Delegate: HTTPClientResponseDelegate & Sendable>: Sendabl
                     self.consumeMoreBodyData0(resultOfPreviousConsume: $0)
                 }
 
-        case .succeedRequest:
+        case .succeedRequest(let backpressurePromise, let executorToCancel):
+            executorToCancel?.cancelRequest(self)
+            backpressurePromise?.fail(HTTPClientError.requestStreamCancelled)
             do {
                 let response = try self.delegate.didFinishRequest(task: self.task)
                 self.task.promise.succeed(response)
@@ -405,7 +388,11 @@ final class RequestBag<Delegate: HTTPClientResponseDelegate & Sendable>: Sendabl
 
         case .doNothing:
             break
-        case .finishStream:
+        case .finishStream(let backpressurePromise, let executorToCancel):
+            // The response was consumed while the request body stream is still open, so the executor still
+            // holds the exchange. The upload is abandoned: cancel it, which closes the connection.
+            executorToCancel?.cancelRequest(self)
+            backpressurePromise?.fail(HTTPClientError.requestStreamCancelled)
             do {
                 let response = try self.delegate.didFinishRequest(task: self.task)
                 self.task.promise.assumeIsolated().succeed(response)
@@ -426,7 +413,12 @@ final class RequestBag<Delegate: HTTPClientResponseDelegate & Sendable>: Sendabl
 
         self.executeFailAction0(action)
 
-        self.loopBoundState.value.redirectTask?.fail(reason: error)
+        // `requestStreamCancelled` only says that this request's own body stream is over, because the
+        // server answered before it was complete. The response, for example a redirect, is the result
+        // of the request. It must not cancel the request that follows the redirect.
+        if (error as? HTTPClientError) != .requestStreamCancelled {
+            self.loopBoundState.value.redirectTask?.fail(reason: error)
+        }
     }
 
     private func executeFailAction0(_ action: RequestBag<Delegate>.StateMachine.FailAction) {

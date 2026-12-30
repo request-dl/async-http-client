@@ -67,6 +67,9 @@ struct HTTP1ConnectionStateMachine {
         case forwardResponseHead(HTTPResponseHead, pauseRequestBodyStream: Bool)
         case forwardResponseBodyParts(CircularBuffer<ByteBuffer>)
         case forwardResponseEnd(FinalSuccessfulStreamAction, CircularBuffer<ByteBuffer>, HTTPHeaders?)
+        /// Forward the response end, close the connection and fail the request with
+        /// `HTTPClientError.requestStreamCancelled`, since its body stream will not be sent any further.
+        case forwardResponseEndAndCancelRequestStream(CircularBuffer<ByteBuffer>, HTTPHeaders?)
 
         case failRequest(Error, FinalFailedStreamAction)
 
@@ -230,7 +233,10 @@ struct HTTP1ConnectionStateMachine {
         }
     }
 
-    mutating func requestCancelled(closeConnection: Bool) -> Action {
+    /// - Parameter keepConnectionIfRequestIsComplete: If the response is complete and the whole request body was
+    ///   sent, the request is finished instead of cancelled, and the connection is not closed because of
+    ///   `closeConnection`. It is closed in every other case.
+    mutating func requestCancelled(closeConnection: Bool, keepConnectionIfRequestIsComplete: Bool = false) -> Action {
         switch self.state {
         case .initialized:
             fatalError(
@@ -248,7 +254,11 @@ struct HTTP1ConnectionStateMachine {
         case .inRequest(var requestStateMachine, let close):
             return self.avoidingStateMachineCoW { state -> Action in
                 let action = requestStateMachine.requestCancelled()
-                state = .inRequest(requestStateMachine, close: close || closeConnection)
+                var closeAfterRequest = close || closeConnection
+                if keepConnectionIfRequestIsComplete, case .sendRequestEnd(_, _, .requestDone) = action {
+                    closeAfterRequest = close
+                }
+                state = .inRequest(requestStateMachine, close: closeAfterRequest)
                 return state.modify(with: action)
             }
 
@@ -481,6 +491,15 @@ extension HTTP1ConnectionStateMachine.State {
                 newFinalAction = .none
             }
             return .forwardResponseEnd(newFinalAction, finalParts, trailers)
+
+        case .forwardResponseEndAndCancelRequestStream(let finalParts, let trailers):
+            guard case .inRequest = self else {
+                assertionFailure("Invalid state: \(self)")
+                self = .closing
+                return .failRequest(HTTPClientError.internalStateFailure(), .close(nil))
+            }
+            self = .closing
+            return .forwardResponseEndAndCancelRequestStream(finalParts, trailers)
 
         case .failRequest(let error, let finalAction):
             switch self {

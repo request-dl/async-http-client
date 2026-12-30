@@ -175,7 +175,7 @@ class HTTPRequestStateMachineTests: XCTestCase {
             "Expected to drop all stream data after having received a response head, with status >= 300"
         )
 
-        XCTAssertEqual(state.channelRead(.end(nil)), .forwardResponseEnd(.close, [], nil))
+        XCTAssertEqual(state.channelRead(.end(nil)), .forwardResponseEndAndCancelRequestStream([], nil))
 
         XCTAssertEqual(
             state.requestStreamPartReceived(part, promise: nil),
@@ -236,7 +236,7 @@ class HTTPRequestStateMachineTests: XCTestCase {
             "Expected to drop all stream data after having received a response head, with status >= 300"
         )
 
-        XCTAssertEqual(state.channelRead(.end(nil)), .forwardResponseEnd(.close, [], nil))
+        XCTAssertEqual(state.channelRead(.end(nil)), .forwardResponseEndAndCancelRequestStream([], nil))
 
         XCTAssertEqual(
             state.requestStreamPartReceived(part, promise: nil),
@@ -787,6 +787,171 @@ class HTTPRequestStateMachineTests: XCTestCase {
         XCTAssertEqual(state.channelInactive(), .wait)
     }
 
+    func testConnectionClosedAfterCompleteEarly2xxResponseCancelsRequestStream() {
+        var state = self.makeStateWithCompleteEarly200ResponseWhileUploading()
+        // The response is complete by its framing. The connection close only cuts the upload short.
+        state.channelInactive().assertFailRequest(HTTPClientError.requestStreamCancelled, .none)
+        XCTAssertEqual(state.channelInactive(), .wait)
+    }
+
+    func testConnectionErrorAfterCompleteEarly2xxResponseCancelsRequestStream() {
+        var state = self.makeStateWithCompleteEarly200ResponseWhileUploading()
+        // For example a connection reset, after the server answered and closed while we were sending.
+        state.errorHappened(IOError(errnoCode: -1, reason: "Test failure"))
+            .assertFailRequest(HTTPClientError.requestStreamCancelled, .close(nil))
+        XCTAssertEqual(state.channelInactive(), .wait)
+    }
+
+    func testNIOSSLUncleanShutdownAfterCompleteEarly2xxResponseCancelsRequestStream() {
+        var state = self.makeStateWithCompleteEarly200ResponseWhileUploading()
+        state.errorHappened(NIOSSLError.uncleanShutdown)
+            .assertFailRequest(HTTPClientError.requestStreamCancelled, .close(nil))
+        XCTAssertEqual(state.channelInactive(), .wait)
+    }
+
+    func testConnectionClosedAfterEarly2xxResponseDelimitedByCloseFailsRequest() {
+        // Without content-length or transfer-encoding, the response end is signalled by the
+        // connection close. The response may be truncated.
+        var state = self.makeStateWithCompleteEarly200ResponseWhileUploading(responseHeaders: [:])
+        state.channelInactive().assertFailRequest(HTTPClientError.remoteConnectionClosed, .none)
+    }
+
+    func testResponseEndWhileConnectionClosesAfterEarly2xxFramedResponseCancelsRequestStream() {
+        var state = HTTPRequestStateMachine(isChannelWritable: true)
+        let requestHead = HTTPRequestHead(version: .http1_1, method: .POST, uri: "/")
+        let metadata = RequestFramingMetadata(connectionClose: false, body: .stream)
+        XCTAssertEqual(
+            state.startRequest(head: requestHead, metadata: metadata),
+            .sendRequestHead(requestHead, sendEnd: false)
+        )
+        let part = IOData.byteBuffer(ByteBuffer(bytes: [0, 1, 2, 3]))
+        XCTAssertEqual(state.requestStreamPartReceived(part, promise: nil), .sendBodyPart(part, nil))
+
+        let responseHead = HTTPResponseHead(version: .http1_1, status: .ok, headers: ["content-length": "3"])
+        let body = ByteBuffer(string: "foo")
+        XCTAssertEqual(
+            state.channelRead(.head(responseHead)),
+            .forwardResponseHead(responseHead, pauseRequestBodyStream: false)
+        )
+        XCTAssertEqual(state.channelReadComplete(), .wait)
+        // No read is outstanding. NIO forwards the rest, since the connection is closing.
+        XCTAssertEqual(state.channelRead(.body(body)), .wait)
+        XCTAssertEqual(state.channelRead(.end(nil)), .forwardResponseEndAndCancelRequestStream([body], nil))
+        XCTAssertEqual(state.channelInactive(), .wait)
+    }
+
+    /// A request whose answer is complete (204) and whose announced body was all written, but whose body
+    /// stream has not finished yet.
+    private func makeStateWithCompleteAnswerAfterFullBody(
+        body: RequestFramingMetadata.Body,
+        written: Int,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) -> HTTPRequestStateMachine {
+        var state = HTTPRequestStateMachine(isChannelWritable: true)
+        let requestHead = HTTPRequestHead(version: .http1_1, method: .PUT, uri: "/")
+        let metadata = RequestFramingMetadata(connectionClose: false, body: body)
+        XCTAssertEqual(
+            state.startRequest(head: requestHead, metadata: metadata),
+            .sendRequestHead(requestHead, sendEnd: false),
+            file: file,
+            line: line
+        )
+        XCTAssertEqual(
+            state.headSent(),
+            .notifyRequestHeadSendSuccessfully(resumeRequestBodyStream: true, startIdleTimer: false),
+            file: file,
+            line: line
+        )
+        let part = IOData.byteBuffer(ByteBuffer(bytes: Array(repeating: 1, count: written)))
+        XCTAssertEqual(
+            state.requestStreamPartReceived(part, promise: nil),
+            .sendBodyPart(part, nil),
+            file: file,
+            line: line
+        )
+        let responseHead = HTTPResponseHead(version: .http1_1, status: .noContent)
+        XCTAssertEqual(
+            state.channelRead(.head(responseHead)),
+            .forwardResponseHead(responseHead, pauseRequestBodyStream: false),
+            file: file,
+            line: line
+        )
+        XCTAssertEqual(
+            state.channelRead(.end(nil)),
+            .forwardResponseEnd(.none, [], nil),
+            file: file,
+            line: line
+        )
+        return state
+    }
+
+    func testCancelAfterCompleteAnswerAndFullFixedSizeBodyFinishesTheRequest() {
+        // Everything announced was written. The request end puts nothing on the wire, so the exchange is done
+        // and the connection can be reused.
+        var state = self.makeStateWithCompleteAnswerAfterFullBody(body: .fixedSize(4), written: 4)
+        XCTAssertEqual(state.requestCancelled(), .sendRequestEnd(trailers: nil, nil, .requestDone))
+        // The writer finishing afterwards is rejected, as for any other finished request.
+        XCTAssertEqual(
+            state.requestStreamFinished(trailers: nil, promise: nil),
+            .failSendStreamFinished(HTTPClientError.requestStreamCancelled, nil)
+        )
+        XCTAssertEqual(state.requestCancelled(), .wait)
+    }
+
+    func testCancelAfterCompleteAnswerAndIncompleteFixedSizeBodyClosesTheConnection() {
+        var state = self.makeStateWithCompleteAnswerAfterFullBody(body: .fixedSize(12), written: 4)
+        state.requestCancelled().assertFailRequest(HTTPClientError.cancelled, .close(nil))
+    }
+
+    func testCancelAfterCompleteAnswerAndChunkedBodyClosesTheConnection() {
+        // The end of a chunked body is a chunk on the wire, and the state machine cannot know that the
+        // body is complete.
+        var state = self.makeStateWithCompleteAnswerAfterFullBody(body: .stream, written: 4)
+        state.requestCancelled().assertFailRequest(HTTPClientError.cancelled, .close(nil))
+    }
+
+    /// A request that streams its body has received a complete 200 response with a
+    /// `content-length: 0` header, while the body is still being uploaded.
+    private func makeStateWithCompleteEarly200ResponseWhileUploading(
+        responseHeaders: HTTPHeaders = ["content-length": "0"],
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) -> HTTPRequestStateMachine {
+        var state = HTTPRequestStateMachine(isChannelWritable: true)
+        let requestHead = HTTPRequestHead(version: .http1_1, method: .POST, uri: "/")
+        let metadata = RequestFramingMetadata(connectionClose: false, body: .stream)
+        XCTAssertEqual(
+            state.startRequest(head: requestHead, metadata: metadata),
+            .sendRequestHead(requestHead, sendEnd: false),
+            file: file,
+            line: line
+        )
+        XCTAssertEqual(
+            state.headSent(),
+            .notifyRequestHeadSendSuccessfully(resumeRequestBodyStream: true, startIdleTimer: false),
+            file: file,
+            line: line
+        )
+        let part = IOData.byteBuffer(ByteBuffer(bytes: [0, 1, 2, 3]))
+        XCTAssertEqual(
+            state.requestStreamPartReceived(part, promise: nil),
+            .sendBodyPart(part, nil),
+            file: file,
+            line: line
+        )
+
+        let responseHead = HTTPResponseHead(version: .http1_1, status: .ok, headers: responseHeaders)
+        XCTAssertEqual(
+            state.channelRead(.head(responseHead)),
+            .forwardResponseHead(responseHead, pauseRequestBodyStream: false),
+            file: file,
+            line: line
+        )
+        XCTAssertEqual(state.channelRead(.end(nil)), .forwardResponseEnd(.none, [], nil), file: file, line: line)
+        return state
+    }
+
     func testFailHTTP1_0RequestThatIsStillUploading() {
         var state = HTTPRequestStateMachine(isChannelWritable: true)
         let requestHead = HTTPRequestHead(version: .http1_1, method: .POST, uri: "/")
@@ -1053,6 +1218,12 @@ extension HTTPRequestStateMachine.Action: Equatable {
             .forwardResponseEnd(let rhsFinalAction, let rhsFinalBuffer, let rhsTrailers)
         ):
             return lhsFinalAction == rhsFinalAction && lhsFinalBuffer == rhsFinalBuffer && lhsTrailers == rhsTrailers
+
+        case (
+            .forwardResponseEndAndCancelRequestStream(let lhsFinalBuffer, let lhsTrailers),
+            .forwardResponseEndAndCancelRequestStream(let rhsFinalBuffer, let rhsTrailers)
+        ):
+            return lhsFinalBuffer == rhsFinalBuffer && lhsTrailers == rhsTrailers
 
         case (.failRequest(_, let lhsFinalAction), .failRequest(_, let rhsFinalAction)):
             return lhsFinalAction == rhsFinalAction

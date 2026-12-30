@@ -15,7 +15,9 @@
 import Logging
 import NIOCore
 import NIOEmbedded
+import NIOHPACK
 import NIOHTTP1
+import NIOHTTP2
 import XCTest
 
 @testable import AsyncHTTPClient
@@ -545,6 +547,71 @@ class HTTP2ClientRequestHandlerTests: XCTestCase {
         }
     }
 
+    func testUploadIsCancelledAfterEarly2xxResponse() throws {
+        let (embedded, requestBag, finishStream) = try self.makeStreamingRequestWithEarly2xxResponse()
+
+        // The response is complete and has no body for the delegate to consume, so the request is done. The h2
+        // stream is closed (reset), or it would stay open for as long as the server lets it.
+        XCTAssertNoThrow(try requestBag.task.futureResult.wait())
+        XCTAssertFalse(embedded.isActive)
+
+        // The rest of the body is not sent.
+        finishStream.succeed(())
+        XCTAssertNil(try embedded.readOutbound(as: HTTPClientRequestPart.self))
+    }
+
+    func testStreamClosedAfterEarly2xxResponseSucceedsTheRequest() throws {
+        let (embedded, requestBag, finishStream) = try self.makeStreamingRequestWithEarly2xxResponse()
+        defer { finishStream.succeed(()) }
+
+        // The server resets the stream, which it may do after a complete response.
+        embedded.pipeline.fireChannelInactive()
+        XCTAssertNoThrow(try requestBag.task.futureResult.wait())
+    }
+
+    /// Starts a request with a streaming body. After the first body part, a complete 200 response
+    /// is received. The body stream writes a second part and finishes once `finishStream` succeeds.
+    private func makeStreamingRequestWithEarly2xxResponse() throws -> (
+        EmbeddedChannel, RequestBag<ResponseAccumulator>, EventLoopPromise<Void>
+    ) {
+        let embedded = EmbeddedChannel()
+        let requestHandler = HTTP2ClientRequestHandler(eventLoop: embedded.eventLoop)
+        try embedded.pipeline.syncOperations.addHandler(requestHandler)
+        try embedded.connect(to: .makeAddressResolvingHost("localhost", port: 0)).wait()
+
+        let finishStream = embedded.eventLoop.makePromise(of: Void.self)
+        let request = try HTTPClient.Request(
+            url: "http://localhost/",
+            method: .POST,
+            body: .stream { writer in
+                writer.write(.byteBuffer(ByteBuffer(bytes: 0...3))).flatMap {
+                    finishStream.futureResult
+                }.flatMap {
+                    writer.write(.byteBuffer(ByteBuffer(bytes: 4...7)))
+                }
+            }
+        )
+        let requestBag = try RequestBag(
+            request: request,
+            eventLoopPreference: .delegate(on: embedded.eventLoop),
+            task: .init(eventLoop: embedded.eventLoop, logger: Logger(label: "test")),
+            redirectHandler: nil,
+            connectionDeadline: .now() + .seconds(30),
+            requestOptions: .forTests(),
+            delegate: ResponseAccumulator(request: request)
+        )
+
+        embedded.write(requestBag, promise: nil)
+        try embedded.receiveHeadAndVerify { XCTAssertEqual($0.method, .POST) }
+        try embedded.receiveBodyAndVerify { XCTAssertEqual($0, .byteBuffer(ByteBuffer(bytes: 0...3))) }
+
+        let responseHead = HTTPResponseHead(version: .http1_1, status: .ok, headers: ["content-length": "0"])
+        try embedded.writeInbound(HTTPClientResponsePart.head(responseHead))
+        embedded.read()
+        try embedded.writeInbound(HTTPClientResponsePart.end(nil))
+        return (embedded, requestBag, finishStream)
+    }
+
     func testChannelBecomesNonWritableDuringHeaderWrite() throws {
         final class ChangeWritabilityOnFlush: ChannelOutboundHandler {
             typealias OutboundIn = Any
@@ -622,4 +689,106 @@ class HTTP2ClientRequestHandlerTests: XCTestCase {
         )
     }
 
+    func testStreamIsResetIfErrorResponseEndsBeforeRequestBodyIsSent() throws {
+        XCTAssertEqual(try self.streamResetsSentAfterEarlyErrorResponse(serverResetsStream: false), [.cancel])
+    }
+
+    func testStreamIsNotResetIfServerResetsStreamInSameReadAsErrorResponseEnd() throws {
+        XCTAssertEqual(try self.streamResetsSentAfterEarlyErrorResponse(serverResetsStream: true), [])
+    }
+
+    private func streamResetsSentAfterEarlyErrorResponse(
+        serverResetsStream: Bool,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws -> [HTTP2ErrorCode] {
+        let eventLoop = EmbeddedEventLoop()
+        let client = EmbeddedChannel(loop: eventLoop)
+        let server = EmbeddedChannel(loop: eventLoop)
+        let resetRecorder = StreamResetRecorder()
+        let multiplexer = HTTP2StreamMultiplexer(mode: .client, channel: client, inboundStreamInitializer: nil)
+        try client.pipeline.syncOperations.addHandlers([NIOHTTP2Handler(mode: .client), resetRecorder, multiplexer])
+        try server.pipeline.syncOperations.addHandler(NIOHTTP2Handler(mode: .server))
+        try client.connect(to: .init(ipAddress: "127.0.0.1", port: 443)).wait()
+        try server.connect(to: .init(ipAddress: "127.0.0.1", port: 443)).wait()
+        try self.interactInMemory(client, server)
+
+        let request = MockHTTPExecutableRequest(
+            head: .init(version: .http1_1, method: .PUT, uri: "/", headers: ["host": "localhost"]),
+            framingMetadata: RequestFramingMetadata(connectionClose: false, body: .fixedSize(10)),
+            raiseErrorIfUnimplementedMethodIsCalled: false
+        )
+        multiplexer.createStreamChannel(promise: nil) { channel in
+            channel.eventLoop.makeCompletedFuture {
+                let handler = HTTP2ClientRequestHandler(eventLoop: channel.eventLoop)
+                let executor = handler.requestExecutor
+                request.resumeRequestBodyStreamCallback = {
+                    executor.writeRequestBodyPart(.byteBuffer(.init(string: "Hello")), request: request, promise: nil)
+                }
+                try channel.pipeline.syncOperations.addHandlers([
+                    HTTP2FramePayloadToHTTP1ClientCodec(httpProtocol: .https), handler,
+                ])
+                channel.pipeline.syncOperations.write(NIOAny(request), promise: nil)
+            }
+        }
+        eventLoop.run()
+        try self.interactInMemory(client, server)
+
+        let streamID = HTTP2StreamID(1)
+        server.write(
+            HTTP2Frame(streamID: streamID, payload: .headers(.init(headers: [":status": "401"], endStream: true))),
+            promise: nil
+        )
+        if serverResetsStream {
+            server.write(HTTP2Frame(streamID: streamID, payload: .rstStream(.noError)), promise: nil)
+        }
+        server.flush()
+        var response = ByteBuffer()
+        while var bytes = try server.readOutbound(as: ByteBuffer.self) {
+            response.writeBuffer(&bytes)
+        }
+        try client.writeInbound(response)
+        eventLoop.run()
+        try self.interactInMemory(client, server)
+
+        XCTAssertEqual(
+            request.events.map(\.kind),
+            [
+                .willExecuteRequest, .requestHeadSent, .resumeRequestBodyStream, .receiveResponseHead,
+                .pauseRequestBodyStream, .receiveResponseEnd, .fail,
+            ],
+            file: file,
+            line: line
+        )
+        return resetRecorder.errorCodes
+    }
+
+    private func interactInMemory(_ first: EmbeddedChannel, _ second: EmbeddedChannel) throws {
+        var operated = true
+        while operated {
+            operated = false
+            if let bytes = try first.readOutbound(as: ByteBuffer.self) {
+                operated = true
+                try second.writeInbound(bytes)
+            }
+            if let bytes = try second.readOutbound(as: ByteBuffer.self) {
+                operated = true
+                try first.writeInbound(bytes)
+            }
+        }
+    }
+}
+
+private final class StreamResetRecorder: ChannelOutboundHandler {
+    typealias OutboundIn = HTTP2Frame
+    typealias OutboundOut = HTTP2Frame
+
+    private(set) var errorCodes: [HTTP2ErrorCode] = []
+
+    func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
+        if case .rstStream(let errorCode) = self.unwrapOutboundIn(data).payload {
+            self.errorCodes.append(errorCode)
+        }
+        context.write(data, promise: promise)
+    }
 }
