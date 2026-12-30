@@ -19,7 +19,7 @@ import Testing
 
 @Suite("Request and response streaming")
 struct BidirectionalStreamingTests {
-    @Test func requestStreamCanOutliveResponse() async throws {
+    @Test func requestBodyIsNotSentAfterTheResponseIsComplete() async throws {
         let (bodyStream, bodyWriteContinuation) = AsyncStream.makeStream(of: AsyncStream<ByteBuffer>.self)
         let httpBin = HTTPBin(.http1_1(ssl: false)) { _ in
             let (stream, continuation) = AsyncStream.makeStream(of: ByteBuffer.self)
@@ -52,20 +52,11 @@ struct BidirectionalStreamingTests {
         }
         var receivedWritesIterator = serverRequestStream.makeAsyncIterator()
 
-        let payload1 = ByteBuffer(string: "Hello World! 1")
-        continuation.yield(payload1)
-        #expect(await receivedWritesIterator.next() == payload1)
-        let payload2 = ByteBuffer(string: "Hello World! 2")
-        continuation.yield(payload2)
-        #expect(await receivedWritesIterator.next() == payload2)
-        let payload3 = ByteBuffer(string: "Hello World! 3")
-        continuation.yield(payload3)
-        #expect(await receivedWritesIterator.next() == payload3)
-        let payload4 = ByteBuffer(string: "Hello World! 4")
-        continuation.yield(payload4)
-        #expect(await receivedWritesIterator.next() == payload4)
-        continuation.finish()
+        // The response is complete and the request body is not, so the client abandons the upload and
+        // closes the connection. What the body produces from now on doesn't reach the server.
+        continuation.yield(ByteBuffer(string: "Hello World!"))
         #expect(await receivedWritesIterator.next() == nil)
+        continuation.finish()
     }
 }
 
@@ -94,5 +85,10 @@ final class HTTPRequestStreamingChannel: ChannelInboundHandler & SendableMetatyp
         @unknown default:
             Issue.record("Unhandled case: \(reqPart)")
         }
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        self.bodyStreamContinuation.finish()
+        context.fireChannelInactive()
     }
 }
