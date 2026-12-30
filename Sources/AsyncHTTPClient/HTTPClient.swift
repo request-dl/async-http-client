@@ -728,7 +728,8 @@ public final class HTTPClient: Sendable {
         eventLoop eventLoopPreference: EventLoopPreference,
         deadline: NIODeadline? = nil,
         logger originalLogger: Logger?,
-        redirectState: RedirectState?
+        redirectState: RedirectState?,
+        cancellationError: (any Error)? = nil
     ) -> Task<Delegate.Response> {
         let logger = (originalLogger ?? HTTPClient.loggingDisabled).attachingRequestInformation(
             request,
@@ -805,6 +806,14 @@ public final class HTTPClient: Sendable {
             return failedTask
         }
 
+        let task: HTTPClient.Task<Delegate.Response> =
+            Task<Delegate.Response>(
+                eventLoop: taskEL,
+                logger: logger,
+                tracing: self.tracing,
+                makeOrGetFileIOThreadPool: self.makeOrGetFileIOThreadPool
+            )
+
         let redirectHandler: RedirectHandler<Delegate.Response>? = {
             guard let redirectState = redirectState else { return nil }
 
@@ -818,18 +827,13 @@ public final class HTTPClient: Sendable {
                     eventLoop: eventLoopPreference,
                     deadline: deadline,
                     logger: logger,
-                    redirectState: newRedirectState
+                    redirectState: newRedirectState,
+                    // Read after the hook, which may have cancelled this task. It can't reach the
+                    // next request by itself, because that request doesn't exist yet.
+                    cancellationError: task.cancellationError
                 )
             }
         }()
-
-        let task: HTTPClient.Task<Delegate.Response> =
-            Task<Delegate.Response>(
-                eventLoop: taskEL,
-                logger: logger,
-                tracing: self.tracing,
-                makeOrGetFileIOThreadPool: self.makeOrGetFileIOThreadPool
-            )
 
         do {
             let requestBag = try RequestBag(
@@ -852,7 +856,11 @@ public final class HTTPClient: Sendable {
                 }
             }
 
-            self.poolManager.executeRequest(requestBag)
+            if let cancellationError = cancellationError {
+                task.fail(reason: cancellationError)
+            } else {
+                self.poolManager.executeRequest(requestBag)
+            }
         } catch {
             delegate.didReceiveError(task: task, error)
             task.failInternal(with: error)
