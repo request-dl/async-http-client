@@ -669,6 +669,41 @@ final class HTTPClientTests: XCTestCaseHTTPClientTestsBaseClass {
         XCTAssertTrue(events.errors.first is CancelledByDelegate)
     }
 
+    func testRedirectWithLargeBodyIsFollowedOverDelegateBasedExecute() throws {
+        // A redirect with more than `HTTPClient.maxBodySizeRedirectResponse` (3KB) of body is not
+        // read: the exchange is cancelled. That cancellation must not reach the next request.
+        let localClient = HTTPClient(eventLoopGroupProvider: .shared(self.clientGroup))
+        defer { XCTAssertNoThrow(try localClient.syncShutdown()) }
+
+        let response = try localClient.get(
+            url: "http://localhost:\(self.defaultHTTPBin.port)/redirect/302-with-body?size=8192"
+        ).wait()
+
+        XCTAssertEqual(response.status, .ok)
+        XCTAssertEqual(response.history.map(\.request.url.path), ["/redirect/302-with-body", "/ok"])
+    }
+
+    func testRedirectWithLargeBodyIsFollowedOverHTTP2WithDelegateBasedExecute() throws {
+        let bin = HTTPBin(.http2())
+        defer { XCTAssertNoThrow(try bin.shutdown()) }
+
+        var configuration = HTTPClient.Configuration()
+        configuration.tlsConfiguration = .clientDefault
+        configuration.tlsConfiguration?.certificateVerification = .none
+        let localClient = HTTPClient(
+            eventLoopGroupProvider: .shared(self.clientGroup),
+            configuration: configuration
+        )
+        defer { XCTAssertNoThrow(try localClient.syncShutdown()) }
+
+        let response = try localClient.get(
+            url: "https://localhost:\(bin.port)/redirect/302-with-body?size=8192"
+        ).wait()
+
+        XCTAssertEqual(response.status, .ok)
+        XCTAssertEqual(response.history.count, 2)
+    }
+
     func testCustomRedirectHandlerCanRefuseRedirectWithLargeBodyOverDelegateBasedExecute() throws {
         // End-to-end version of `RequestBagTests
         // .testRedirectStrategyDoesNotFollowWithLargeAnnouncedBodyDeliversResponseNormally`:
