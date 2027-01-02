@@ -48,7 +48,10 @@ extension HTTPConnectionPool {
         switch error {
         case is SOCKSError.AuthenticationFailed, is SOCKSError.NoValidAuthenticationMethod:
             return true
-        case NIOSSLError.handshakeFailed(.sslError), NIOSSLError.handshakeFailed(.invalidSNIName):
+        case NIOSSLError.handshakeFailed(.sslError(let errors)):
+            // NIOSSL reports the peer closing the connection as a TLS error too.
+            return !errors.contains(.eofDuringHandshake)
+        case NIOSSLError.handshakeFailed(.invalidSNIName):
             return true
         case let error as NIOSSLExtraError:
             return error == .failedToValidateHostname || error == .serverHostnameImpossibleToMatch
