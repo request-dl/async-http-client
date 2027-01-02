@@ -126,7 +126,8 @@ extension HTTPConnectionPool.ConnectionFactory {
                     logger: logger,
                     streamChannelDebugInitializer:
                         self.clientConfiguration.http2StreamChannelDebugInitializer,
-                    setup: setup
+                    setup: setup,
+                    settingsDeadline: deadline
                 ).whenComplete { result in
                     switch result {
                     case .success((let connection, let maximumStreams)):
@@ -489,7 +490,7 @@ extension HTTPConnectionPool.ConnectionFactory {
                     let sync = channel.pipeline.syncOperations
                     let context = try sync.context(handlerType: TLSEventsHandler.self)
                     return sync.removeHandler(context: context).flatMapThrowing {
-                        try Self.matchALPNToHTTPVersion(negotiated, channel: channel)
+                        try self.matchALPNToHTTPVersion(negotiated, channel: channel)
                     }
                 } catch {
                     return channel.eventLoop.makeFailedFuture(error)
@@ -579,13 +580,17 @@ extension HTTPConnectionPool.ConnectionFactory {
         promise: EventLoopPromise<NegotiatedProtocol>
     ) {
         precondition(self.key.scheme.usesTLS, "Unexpected scheme")
+        // Set by `NWWaitingHandler` when Network.framework refuses the handshake for good. It closes the
+        // channel then, and the connection attempt fails with this error instead of the close.
+        let permanentWaitingFailure = NIOLockedValueBox<Error?>(nil)
         let bootstrapFuture = self.makeTLSBootstrap(
             requester: requester,
             connectionID: connectionID,
             deadline: deadline,
             eventLoop: eventLoop,
             logger: logger,
-            setup: setup
+            setup: setup,
+            permanentWaitingFailure: permanentWaitingFailure
         )
 
         bootstrapFuture.whenComplete { result in
@@ -621,8 +626,11 @@ extension HTTPConnectionPool.ConnectionFactory {
                         return channel.eventLoop.makeFailedFuture(HTTPClientError.remoteConnectionClosed)
                     }
                 }.flatMapThrowing { channel, alpn in
-                    try Self.matchALPNToHTTPVersion(alpn, channel: channel)
+                    try self.matchALPNToHTTPVersion(alpn, channel: channel)
                 }.flatMapErrorThrowing { error in
+                    if let permanentFailure = permanentWaitingFailure.withLockedValue({ $0 }) {
+                        throw permanentFailure
+                    }
                     // If NIOTransportSecurity is used, we want to map NWErrors into NWPOsixErrors or NWTLSError.
                     #if canImport(Network)
                     throw HTTPClient.NWErrorHandler.translateError(error)
@@ -642,7 +650,8 @@ extension HTTPConnectionPool.ConnectionFactory {
         deadline: NIODeadline,
         eventLoop: EventLoop,
         logger: Logger,
-        setup: HTTPConnectionSetupRecorder
+        setup: HTTPConnectionSetupRecorder,
+        permanentWaitingFailure: NIOLockedValueBox<Error?>
     ) -> EventLoopFuture<NIOClientTCPBootstrapProtocol> {
         if let localAddress = self.key.localAddress, !localAddress.isIPAddress {
             return eventLoop.makeFailedFuture(HTTPClientError.invalidLocalAddress)
@@ -692,7 +701,11 @@ extension HTTPConnectionPool.ConnectionFactory {
                         do {
                             try channel.pipeline.syncOperations.addHandler(HTTPClient.NWErrorHandler())
                             try channel.pipeline.syncOperations.addHandler(
-                                NWWaitingHandler(requester: requester, connectionID: connectionID)
+                                NWWaitingHandler(
+                                    requester: requester,
+                                    connectionID: connectionID,
+                                    permanentFailure: permanentWaitingFailure
+                                )
                             )
                             // we don't need to set a TLS deadline for NIOTS connections, since the
                             // TLS handshake is part of the TS connection bootstrap. If the TLS
@@ -835,13 +848,24 @@ extension HTTPConnectionPool.ConnectionFactory {
         #endif
     }
 
-    private static func matchALPNToHTTPVersion(_ negotiated: String?, channel: Channel) throws -> NegotiatedProtocol {
+    /// Maps the ALPN answer to an HTTP version. An answer the client did not offer is refused and the channel
+    /// is closed: NIOSSL refuses one during the handshake, Network.framework completes the handshake.
+    func matchALPNToHTTPVersion(_ negotiated: String?, channel: Channel) throws -> NegotiatedProtocol {
+        let offersHTTP2: Bool
+        switch self.clientConfiguration.httpVersion.configuration {
+        case .automatic:
+            offersHTTP2 = true
+        case .http1Only:
+            offersHTTP2 = false
+        }
+
         switch negotiated {
         case .none, .some("http/1.1"):
             return .http1_1(channel)
-        case .some("h2"):
+        case .some("h2") where offersHTTP2:
             return .http2(channel)
         case .some(let unsupported):
+            channel.close(promise: nil)
             throw HTTPClientError.serverOfferedUnsupportedApplicationProtocol(unsupported)
         }
     }
@@ -867,7 +891,7 @@ extension ConnectionPool.Key {
 extension ConnectionTarget {
     fileprivate var sslServerHostname: String? {
         switch self {
-        case .domain(let domain, _): return domain
+        case .domain(let domain, _): return domain.withoutTrailingDot
         case .ipAddress, .unixSocket: return nil
         }
     }
